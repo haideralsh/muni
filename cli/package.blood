@@ -1,0 +1,8 @@
+Package {
+    name: "muni_cli"
+    version: "0.1.0"
+    entry: "muni_cli.main"
+    deps: [
+        Dep { name: "muni" }
+    ]
+}

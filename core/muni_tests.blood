@@ -1,0 +1,275 @@
+/// Comprehensive test suite covering every Muni Calculator specification feature.
+namespace muni
+
+test "numbers: integers, commas, leading dot, and 10 fractional digits" {
+    let doc = eval_document("42\n1,234.56 + .44\n1 / 3")
+    assert doc.lines.len() == 3
+    assert doc.lines[0].formatted == "42"
+    assert doc.lines[1].formatted == "1,235"
+    assert doc.lines[2].formatted == "0.3333333333"
+}
+
+test "arithmetic operators and precedence" {
+    let doc = eval_document("2 + 2\n10 * 3\n10 × 3\n15 / 4\n(5 + 3) ^ 2\n2 ^ 3 ^ 2\n-5 + 12\n2 ^ -3\n9 ^ 0.5")
+    assert doc.lines[0].formatted == "4"
+    assert doc.lines[1].formatted == "30"
+    assert doc.lines[2].formatted == "30"
+    assert doc.lines[3].formatted == "3.75"
+    assert doc.lines[4].formatted == "64"
+    assert doc.lines[5].formatted == "512"
+    assert doc.lines[6].formatted == "7"
+    assert doc.lines[7].formatted == "0.125"
+    assert doc.lines[8].formatted == "3"
+}
+
+test "modulo: truncated division, case-insensitive, decimals, and unitless only" {
+    let doc = eval_document("10 mod 3\n17 MOD 5\n5.5 mod 2\n-5 mod 2\n5 mod -2\n10 mod 3 + 1\n$10 mod 3\n10 mod 0")
+    assert doc.lines[0].formatted == "1"
+    assert doc.lines[1].formatted == "2"
+    assert doc.lines[2].formatted == "1.5"
+    assert doc.lines[3].formatted == "-1"
+    assert doc.lines[4].formatted == "1"
+    assert doc.lines[5].formatted == "2"
+    assert doc.lines[6].value is .None
+    assert doc.lines[7].value is .None
+}
+
+test "variables: single-word, multi-word, case-sensitive, and longest match" {
+    let doc = eval_document("""
+        x = 5
+        y = x * 10
+        y + 3
+        X + 1
+        hourly rate = $45
+        hours worked = 8
+        hourly rate * hours worked
+        rate = 10
+        rate + 1
+        """)
+    assert doc.lines[0].formatted == "5"
+    assert doc.lines[1].formatted == "50"
+    assert doc.lines[2].formatted == "53"
+    // Case-sensitive: X is undefined.
+    assert doc.lines[3].value is .None
+    assert doc.lines[4].formatted == "$45"
+    assert doc.lines[5].formatted == "8"
+    assert doc.lines[6].formatted == "$360"
+    assert doc.lines[7].formatted == "10"
+    assert doc.lines[8].formatted == "11"
+}
+
+test "variables derived from aggregates are excluded from total to prevent double counting" {
+    let doc = eval_document("foo = 100 + 200\nbar = =total * 2\nfoo + bar")
+    assert doc.lines[0].formatted == "300"
+    assert !doc.lines[0].from_aggregate
+    assert doc.lines[1].formatted == "600"
+    assert doc.lines[1].from_aggregate
+    assert doc.lines[2].formatted == "900"
+    assert doc.lines[2].from_aggregate
+    assert doc.total_formatted == "300"
+}
+
+test "currencies: all four symbols, operations, negative formatting, and mismatches" {
+    let doc = eval_document("""
+        $10 + $15.50
+        $1,234.56
+        $100 + 20
+        €30 * 1.19
+        £100 / 4
+        $100 / $25
+        -$50
+        ¥1,500 + ¥500
+        $10 + €5
+        $10 - £2
+        $10 * $2
+        $100 / €25
+        """)
+    assert doc.lines[0].formatted == "$25.5"
+    assert doc.lines[1].formatted == "$1,234.56"
+    assert doc.lines[2].formatted == "$120"
+    assert doc.lines[3].formatted == "€35.7"
+    assert doc.lines[4].formatted == "£25"
+    assert doc.lines[5].formatted == "4"
+    assert doc.lines[6].formatted == "$-50"
+    assert doc.lines[7].formatted == "¥2,000"
+    // Incompatible currency operations produce no output.
+    assert doc.lines[8].value is .None
+    assert doc.lines[9].value is .None
+    assert doc.lines[10].value is .None
+    assert doc.lines[11].value is .None
+}
+
+test "percentages: literals, of/on/off, shorthands, and combined precedence" {
+    let doc = eval_document("""
+        12.5%
+        20% of 10
+        $50 * 10%
+        5% on 30
+        $100 + 10%
+        6% off 40
+        $200 - 10%
+        15% OF 200
+        10% On $50
+        10% OFF $200
+        200 + 10%
+        200 - 15%
+        10 * 20%
+        10 + 5% of 20
+        50% of 10 * 2
+        -20% of 10
+        """)
+    assert doc.lines[0].formatted == "12.5%"
+    assert doc.lines[1].formatted == "2"
+    assert doc.lines[2].formatted == "$5"
+    assert doc.lines[3].formatted == "31.5"
+    assert doc.lines[4].formatted == "$110"
+    assert doc.lines[5].formatted == "37.6"
+    assert doc.lines[6].formatted == "$180"
+    assert doc.lines[7].formatted == "30"
+    assert doc.lines[8].formatted == "$55"
+    assert doc.lines[9].formatted == "$180"
+    assert doc.lines[10].formatted == "220"
+    assert doc.lines[11].formatted == "170"
+    assert doc.lines[12].formatted == "2"
+    assert doc.lines[13].formatted == "11"
+    assert doc.lines[14].formatted == "10"
+    assert doc.lines[15].formatted == "-2"
+}
+
+test "aggregates: sum, total, avg, average, and currency preservation" {
+    let doc = eval_document("$100\n$200\n$300\n=sum\n=avg\n=average")
+    assert doc.lines[0].formatted == "$100"
+    assert doc.lines[1].formatted == "$200"
+    assert doc.lines[2].formatted == "$300"
+    assert doc.lines[3].formatted == "$600"
+    assert doc.lines[4].formatted == "$200"
+    assert doc.lines[5].formatted == "$200"
+    assert doc.total_formatted == "$600"
+}
+
+test "aggregates: mixed currency falls back to unitless, single currency + plain preserves currency" {
+    let mixed = eval_document("$100\n€50\n=total\n=avg")
+    assert mixed.lines[2].formatted == "150"
+    assert mixed.lines[3].formatted == "75"
+    assert mixed.total_formatted == "150"
+
+    let single_plus_plain = eval_document("$100\n50\n=total")
+    assert single_plus_plain.lines[2].formatted == "$150"
+    assert single_plus_plain.total_formatted == "$150"
+}
+
+test "aggregates: =prev chaining, skipping comments/blanks, assignment, and empty start" {
+    let empty_prev = eval_document("=prev\n=sum\n=avg")
+    assert empty_prev.lines[0].value is .None
+    assert empty_prev.lines[1].formatted == "0"
+    assert empty_prev.lines[2].formatted == "0"
+
+    let chain = eval_document("100\n\n# skip comment\n=prev + 10\n=prev * 2")
+    assert chain.lines[0].formatted == "100"
+    assert chain.lines[1].value is .None
+    assert chain.lines[2].value is .None
+    assert chain.lines[3].formatted == "110"
+    assert chain.lines[4].formatted == "220"
+
+    let assign = eval_document("cost = 20 + 56\ndiscounted = =prev - 20")
+    assert assign.lines[0].formatted == "76"
+    assert assign.lines[1].formatted == "56"
+    assert assign.total_formatted == "76"
+}
+
+test "aggregates: section subtotals reset and are excluded from total" {
+    let doc = eval_document("10\n20\n=subtotal\n\n5\n15\n=subtotal\n\n=total")
+    assert doc.lines[0].formatted == "10"
+    assert doc.lines[1].formatted == "20"
+    assert doc.lines[2].formatted == "30"
+    assert doc.lines[4].formatted == "5"
+    assert doc.lines[5].formatted == "15"
+    assert doc.lines[6].formatted == "20"
+    assert doc.lines[8].formatted == "50"
+    assert doc.total_formatted == "50"
+}
+
+test "comments, blank lines, and trip budget end-to-end" {
+    let doc = eval_document(SAMPLE_NOTE)
+    assert doc.lines[0].value is .None
+    assert doc.lines[1].formatted == "$420"
+    assert doc.lines[2].formatted == "$450"
+    assert doc.lines[3].formatted == "$200"
+    assert doc.lines[4].value is .None
+    assert doc.lines[5].value is .None
+    assert doc.lines[6].formatted == "$1,177"
+    assert doc.total_formatted == "$1,070"
+}
+
+test "graceful error handling isolates broken lines" {
+    let doc = eval_document("10\n1 / 0\nfoo + bar\n((2 + 3)\n20\n=total")
+    assert doc.lines[0].formatted == "10"
+    assert doc.lines[1].value is .None
+    assert doc.lines[2].value is .None
+    assert doc.lines[3].value is .None
+    assert doc.lines[4].formatted == "20"
+    assert doc.lines[5].formatted == "30"
+}
+
+test "auto-format replaces star with multiplication sign outside comments" {
+    assert auto_format_line("10 * 3") == "10 × 3"
+    assert auto_format_line("hotel = $150 * 3 # 3 * nights") == "hotel = $150 × 3 # 3 * nights"
+    assert auto_format_line("# just * comment") == "# just * comment"
+}
+
+test "syntax highlighter classifies all documented token kinds" {
+    let spans = highlight_line("tax = 10% on ($100 + =total) # note")
+    assert !spans.is_empty()
+    let saw_var_def = false
+    let saw_pct = false
+    let saw_op = false
+    let saw_paren = false
+    let saw_cur = false
+    let saw_agg = false
+    let saw_comment = false
+    let covered: u64 = 0
+    for sp in spans {
+        assert sp.start == covered
+        covered = sp.end
+        match sp.kind {
+            .VariableDef => saw_var_def = true
+            .Percent => saw_pct = true
+            .Operator => saw_op = true
+            .Paren => saw_paren = true
+            .Currency => saw_cur = true
+            .Aggregate => saw_agg = true
+            .Comment => saw_comment = true
+            .Plain | .Number | .VariableRef => {}
+        }
+    }
+    assert covered == "tax = 10% on ($100 + =total) # note".len()
+    assert saw_var_def && saw_pct && saw_op && saw_paren && saw_cur && saw_agg && saw_comment
+}
+
+test "notebook editing, star auto-conversion, tabs, and copy helpers" {
+    let nb = Notebook.new("Budget", .None, "10")
+    nb.tabs[0].move_end()
+    nb.tabs[0].insert_str(" ")
+    nb.tabs[0].insert_str("*")
+    nb.tabs[0].insert_str(" 4")
+    assert nb.tabs[0].lines[0] == "10 × 4"
+    assert nb.tabs[0].eval.lines[0].formatted == "40"
+
+    nb.tabs[0].insert_newline()
+    nb.tabs[0].insert_str("5")
+    assert nb.tabs[0].lines.len() == 2
+    assert nb.tabs[0].eval.total_formatted == "45"
+
+    assert nb.copy_line_result(0) == .Some("40")
+    assert nb.last_copied == "40"
+    assert nb.copy_total() == "45"
+    assert nb.last_copied == "45"
+
+    nb.new_tab()
+    assert nb.tabs.len() == 2
+    assert nb.active == 1
+    nb.select_tab(0)
+    assert nb.active == 0
+    nb.close_tab(1)
+    assert nb.tabs.len() == 1
+}

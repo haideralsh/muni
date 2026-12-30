@@ -1,0 +1,12 @@
+Package {
+    name: "muni_tui"
+    version: "0.1.0"
+    entry: "muni_tui.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "muni" }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

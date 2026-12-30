@@ -1,0 +1,532 @@
+/// Interactive full-screen Terminal UI for the Muni notepad calculator (`pkg/tui`).
+namespace muni_tui
+
+@derive(Copy, Eq)
+pub enum Msg {
+    SelectTab(u64)
+    NewTab
+    CloseTab(u64)
+    FocusLine(u64)
+    CopyLine(u64)
+    CopyTotal
+}
+
+pub struct State {
+    pub nb: muni.Notebook
+    pub pending_clipboard: Option<str> = .None
+    pub pending_save: bool = false
+    pub scroll_row: u64 = 0
+}
+
+priv fn token_color(kind: muni.HighlightKind) -> ui.tokens.PackedColor {
+    match kind {
+        .Plain => ui.tokens.PackedColor.hex(0xE6EDF3u32)
+        .Number => ui.tokens.PackedColor.hex(0x79C0FFu32)
+        .Currency => ui.tokens.PackedColor.hex(0x56D364u32)
+        .Percent => ui.tokens.PackedColor.hex(0xE3B341u32)
+        .Operator => ui.tokens.PackedColor.hex(0xFF7B72u32)
+        .Paren => ui.tokens.PackedColor.hex(0xD2A8FFu32)
+        .VariableDef => ui.tokens.PackedColor.hex(0x58A6FFu32)
+        .VariableRef => ui.tokens.PackedColor.hex(0xA5D6FFu32)
+        .Aggregate => ui.tokens.PackedColor.hex(0xBC8CFFu32)
+        .Comment => ui.tokens.PackedColor.hex(0x8B949Eu32)
+    }
+}
+
+priv fn token_style(kind: muni.HighlightKind, invert: bool) -> tui.Style {
+    let fg = token_color(kind)
+    let is_bold = kind is .VariableDef | .Aggregate
+    let is_italic = kind is .Comment
+    tui.Style {
+        foreground: fg
+        bold: is_bold
+        italic: is_italic
+        reverse: invert
+    }
+}
+
+/// Emits syntax-highlighted spans for `line`, highlighting the cursor cell if `show_cursor` is true.
+priv fn draw_highlighted_line(mut v: tui.View<Msg>, line: str, cursor_col: u64, show_cursor: bool) {
+    let spans = muni.highlight_line(line)
+    let col = if cursor_col > line.len() { line.len() } else { cursor_col }
+    v.rich(tui.TextOptions { width: .Fill }) { mut v =>
+        if line.is_empty() {
+            if show_cursor {
+                v.span(" ", tui.Style { reverse: true })
+            } else {
+                v.span(" ", tui.Style {})
+            }
+        } else {
+            let cursor_drawn = false
+            for sp in spans {
+                if show_cursor && !cursor_drawn && col >= sp.start && col < sp.end {
+                    let cur_end = col + 1
+                    while cur_end < sp.end && (line.byte(cur_end) & 0xC0) == 0x80 {
+                        cur_end += 1
+                    }
+                    if col > sp.start {
+                        let before: view str = line[sp.start..col]
+                        v.span(before.to_owned(), token_style(sp.kind, false))
+                    }
+                    let ch: view str = line[col..cur_end]
+                    v.span(ch.to_owned(), token_style(sp.kind, true))
+                    if cur_end < sp.end {
+                        let after: view str = line[cur_end..sp.end]
+                        v.span(after.to_owned(), token_style(sp.kind, false))
+                    }
+                    cursor_drawn = true
+                } else {
+                    let seg: view str = line[sp.start..sp.end]
+                    v.span(seg.to_owned(), token_style(sp.kind, false))
+                }
+            }
+            if show_cursor && !cursor_drawn {
+                v.span(" ", tui.Style { reverse: true })
+            }
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: tui.View<Msg>) {
+    let bg_root = ui.tokens.PackedColor.hex(0x0D1117u32)
+    let bg_bar = ui.tokens.PackedColor.hex(0x161B22u32)
+    let bg_sidebar = ui.tokens.PackedColor.hex(0x11161Eu32)
+    let bg_active_line = ui.tokens.PackedColor.hex(0x1C2128u32)
+    let bg_hover = ui.tokens.PackedColor.hex(0x21262Du32)
+    let border_col = ui.tokens.PackedColor.hex(0x30363Du32)
+    let fg_muted = ui.tokens.PackedColor.hex(0x8B949Eu32)
+    let fg_result = ui.tokens.PackedColor.hex(0x56D364u32)
+    let fg_total = ui.tokens.PackedColor.hex(0x7EE787u32)
+    let fg_tab_active = ui.tokens.PackedColor.hex(0xF0F6FCu32)
+
+    let tab = s.nb.tabs[s.nb.active]
+    let total_rows = v.height().to_u64()
+    let visible_lines: u64 = if total_rows > 4 { total_rows - 3 } else { 1 }
+    let start_row = s.scroll_row
+    let end_row = if start_row + visible_lines < tab.lines.len() {
+        start_row + visible_lines
+    } else {
+        tab.lines.len()
+    }
+
+    v.col(tui.Box { width: .Fill, height: .Fill, background: bg_root }) { mut v =>
+        // Top tab bar
+        v.row(tui.Box {
+            width: .Fill
+            height: .Fixed { cells: 1 }
+            background: bg_bar
+            gap: 1
+            padding: tui.Insets { left: 1, right: 1 }
+        }) { mut v =>
+            v.text("Muni", tui.TextOptions { foreground: fg_total, bold: true })
+            for i in 0..s.nb.tabs.len() {
+                let t = s.nb.tabs[i]
+                let is_active = i == s.nb.active
+                let dirty_mark = if t.dirty { "*" } else { "" }
+                let label = " ${t.title}$dirty_mark "
+                let tab_bg = if is_active { bg_active_line } else { bg_bar }
+                let tab_fg = if is_active { fg_tab_active } else { fg_muted }
+                v.box_keyed("tab-$i", tui.Box {
+                    background: tab_bg
+                    hover_background: bg_hover
+                }) { mut v =>
+                    v.on_click(.SelectTab(i))
+                    v.text(label, tui.TextOptions { foreground: tab_fg, bold: is_active })
+                }
+            }
+            v.box_keyed("new-tab", tui.Box {
+                background: bg_bar
+                hover_background: bg_hover
+            }) { mut v =>
+                v.on_click(.NewTab)
+                v.text(" + ", tui.TextOptions { foreground: fg_muted, bold: true })
+            }
+        }
+
+        // Main split workspace: line-by-line editor (left) + aligned results sidebar (right)
+        v.col(tui.Box {
+            width: .Fill
+            height: .Fill
+            background: bg_root
+            border: .TopThin
+            border_color: border_col
+        }) { mut v =>
+            for row in start_row..end_row {
+                let is_cursor = row == tab.cursor_row
+                let row_bg = if is_cursor { bg_active_line } else { bg_root }
+                let line = tab.lines[row]
+                let res_text = if row < tab.eval.lines.len() {
+                    tab.eval.lines[row].formatted
+                } else {
+                    ""
+                }
+                v.row_keyed("line-$row", tui.Box {
+                    width: .Fill
+                    height: .Fixed { cells: 1 }
+                    background: row_bg
+                }) { mut v =>
+                    // Left editor cell
+                    v.row_keyed("ed-$row", tui.Box {
+                        width: .FillWeight { weight: 3 }
+                        height: .Fixed { cells: 1 }
+                        background: row_bg
+                        padding: tui.Insets { left: 1, right: 1 }
+                    }) { mut v =>
+                        v.on_click(.FocusLine(row))
+                        draw_highlighted_line(mut v, line, tab.cursor_col, is_cursor)
+                    }
+                    // Right sidebar result cell (click to copy)
+                    v.row_keyed("res-$row", tui.Box {
+                        width: .Fixed { cells: 24 }
+                        height: .Fixed { cells: 1 }
+                        background: bg_sidebar
+                        hover_background: bg_hover
+                        border: .LeftThin
+                        border_color: border_col
+                        padding: tui.Insets { left: 1, right: 1 }
+                    }) { mut v =>
+                        if !res_text.is_empty() {
+                            v.on_click(.CopyLine(row))
+                            v.text(res_text, tui.TextOptions {
+                                width: .Fill
+                                foreground: fg_result
+                                align: .End
+                                bold: true
+                            })
+                        } else {
+                            v.text("", tui.TextOptions { width: .Fill })
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom status bar with clickable running Total
+        v.row(tui.Box {
+            width: .Fill
+            height: .Fixed { cells: 1 }
+            background: bg_bar
+            padding: tui.Insets { left: 1, right: 1 }
+            gap: 2
+        }) { mut v =>
+            v.box_keyed("status-total", tui.Box {
+                background: bg_bar
+                hover_background: bg_hover
+            }) { mut v =>
+                v.on_click(.CopyTotal)
+                v.text("Total: ${tab.eval.total_formatted}", tui.TextOptions {
+                    foreground: fg_total
+                    bold: true
+                })
+            }
+            if !s.nb.status_msg.is_empty() {
+                v.text(s.nb.status_msg, tui.TextOptions { foreground: fg_tab_active })
+            }
+            v.text("^T New Tab  ^W Close  ^Y Copy  ^S Save  ^Q Quit", tui.TextOptions {
+                width: .Fill
+                foreground: fg_muted
+                align: .End
+            })
+        }
+    }
+}
+
+pub fn update(mut s: State, msg: Msg) -> tui.Action {
+    match msg {
+        .SelectTab(idx) => {
+            s.nb.select_tab(idx)
+            s.scroll_row = 0
+            .Redraw
+        }
+        .NewTab => {
+            s.nb.new_tab()
+            s.scroll_row = 0
+            .Redraw
+        }
+        .CloseTab(idx) => {
+            s.nb.close_tab(idx)
+            s.scroll_row = 0
+            .Redraw
+        }
+        .FocusLine(row) => {
+            let tab_idx = s.nb.active
+            if row < s.nb.tabs[tab_idx].lines.len() {
+                s.nb.tabs[tab_idx].cursor_row = row
+                s.nb.tabs[tab_idx].cursor_col = s.nb.tabs[tab_idx].lines[row].len()
+            }
+            .Redraw
+        }
+        .CopyLine(row) => {
+            if s.nb.copy_line_result(row) is .Some(val) {
+                s.pending_clipboard = .Some(val)
+            }
+            .Redraw
+        }
+        .CopyTotal => {
+            let val = s.nb.copy_total()
+            s.pending_clipboard = .Some(val)
+            .Redraw
+        }
+    }
+}
+
+priv fn push_utf8_scalar(mut b: std.bytes.Bytes, cp: u32) -> bool {
+    if cp < 0x20 || cp == 0x7F || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
+        return false
+    }
+    if cp < 0x80 {
+        b.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        b.push_byte((0xC0 | (cp >> 6)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        b.push_byte((0xE0 | (cp >> 12)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        b.push_byte((0xF0 | (cp >> 18)).to_u8())
+        b.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+    true
+}
+
+pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
+    match ev {
+        .Key { code, mods, kind, .. } => {
+            if kind == terminal.KEY_RELEASE { return .None }
+            let ctrl = (mods & terminal.MOD_CTRL) != 0
+            if ctrl {
+                if code == 'q' || code == 'Q' || code == 'c' || code == 'C' {
+                    return .Quit
+                }
+                if code == 't' || code == 'T' {
+                    s.nb.new_tab()
+                    s.scroll_row = 0
+                    return .Redraw
+                }
+                if code == 'w' || code == 'W' {
+                    let cur = s.nb.active
+                    s.nb.close_tab(cur)
+                    s.scroll_row = 0
+                    return .Redraw
+                }
+                if code == 'n' || code == 'N' {
+                    s.nb.next_tab()
+                    s.scroll_row = 0
+                    return .Redraw
+                }
+                if code == 'y' || code == 'Y' {
+                    let row = s.nb.tabs[s.nb.active].cursor_row
+                    if s.nb.copy_line_result(row) is .Some(val) {
+                        s.pending_clipboard = .Some(val)
+                    } else {
+                        let tot = s.nb.copy_total()
+                        s.pending_clipboard = .Some(tot)
+                    }
+                    return .Redraw
+                }
+                if code == 's' || code == 'S' {
+                    s.pending_save = true
+                    return .Redraw
+                }
+                return .None
+            }
+            let idx = s.nb.active
+            if code == terminal.KEY_ENTER {
+                s.nb.tabs[idx].insert_newline()
+                return .Redraw
+            }
+            if code == terminal.KEY_BACKSPACE {
+                s.nb.tabs[idx].backspace()
+                return .Redraw
+            }
+            if code == terminal.KEY_DELETE {
+                s.nb.tabs[idx].delete_forward()
+                return .Redraw
+            }
+            if code == terminal.KEY_LEFT {
+                s.nb.tabs[idx].move_left()
+                return .Redraw
+            }
+            if code == terminal.KEY_RIGHT {
+                s.nb.tabs[idx].move_right()
+                return .Redraw
+            }
+            if code == terminal.KEY_UP {
+                s.nb.tabs[idx].move_up()
+                if s.nb.tabs[idx].cursor_row < s.scroll_row {
+                    s.scroll_row = s.nb.tabs[idx].cursor_row
+                }
+                return .Redraw
+            }
+            if code == terminal.KEY_DOWN {
+                s.nb.tabs[idx].move_down()
+                return .Redraw
+            }
+            if code == terminal.KEY_HOME {
+                s.nb.tabs[idx].move_home()
+                return .Redraw
+            }
+            if code == terminal.KEY_END {
+                s.nb.tabs[idx].move_end()
+                return .Redraw
+            }
+            if code == terminal.KEY_TAB {
+                s.nb.next_tab()
+                s.scroll_row = 0
+                return .Redraw
+            }
+            if code == terminal.KEY_ESCAPE {
+                s.nb.status_msg = ""
+                return .Redraw
+            }
+            // Printable Unicode scalar (e.g. digits, operators, $, €, £, ¥, *, ×, letters).
+            let buf = std.bytes.Bytes.with_capacity(4)
+            if push_utf8_scalar(mut buf, code) {
+                let ch_opt: Option<str> = try { .Some(buf.to_str()?) } catch { std.Malformed { .. } => .None }
+                if ch_opt is .Some(ch) {
+                    s.nb.tabs[idx].insert_str(ch)
+                    return .Redraw
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn flush_side_effects(mut s: State) needs { std.sys.Fs, std.sys.Stdio } {
+    if s.pending_clipboard is .Some(text) {
+        let osc = std.bytes.Bytes.with_capacity(text.len() * 2 + 32)
+        if terminal.write_clipboard_target(mut osc, .Clipboard, text, .None) {
+            std.sys.Stdio.write_out(osc) catch {
+                std.sys.IoError { .. } => s.nb.status_msg = "Clipboard write failed"
+            }
+        }
+        s.pending_clipboard = .None
+    }
+    if s.pending_save {
+        s.pending_save = false
+        let idx = s.nb.active
+        let path: str = match s.nb.tabs[idx].path {
+            .Some(p) => p.clone()
+            .None => "muni-note.txt"
+        }
+        let body = s.nb.tabs[idx].to_text()
+        let saved: bool = try {
+            std.sys.write_text(path, body)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if saved {
+            s.nb.tabs[idx].path = .Some(path.clone())
+            s.nb.tabs[idx].dirty = false
+            s.nb.status_msg = "Saved $path"
+        } else {
+            s.nb.status_msg = "Failed to save $path"
+        }
+    }
+}
+
+priv fn read_note_file(path: str) -> (str, str) needs { std.sys.Fs } {
+    try {
+        (std.sys.Fs.read_text(path)?, "Opened $path")
+    } catch {
+        std.sys.IoError { .. } => ("# $path\n", "New file: $path")
+        std.Malformed { .. } => ("# $path (non-UTF-8)\n", "Invalid UTF-8 in $path")
+    }
+}
+
+priv fn load_initial_notebook(args: [str]) -> muni.Notebook needs { std.sys.Fs } {
+    if args.is_empty() {
+        return muni.Notebook.new("Untitled 1", .None, muni.SAMPLE_NOTE)
+    }
+    let first = args[0]
+    let (first_text, first_msg) = read_note_file(first)
+    let nb = muni.Notebook.new(first, .Some(first.clone()), first_text)
+    nb.status_msg = first_msg
+    for i in 1..args.len() {
+        let p = args[i]
+        let (txt, _) = read_note_file(p)
+        nb.tabs.push(muni.NoteTab.from_text(p, .Some(p.clone()), txt))
+    }
+    nb
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let args = std.os.args()
+        let state = State { nb: load_initial_notebook(args) }
+        let config = tui.RunConfig { title: "Muni Calculator" }
+        let rt = tui.Runtime.new<Msg>(100, 30, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<Msg>(16)
+        defer std.sync.Channel.release(inbox)
+
+        let status = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v => draw(s, mut v) },
+            { mut s, move msg =>
+                let act = update(mut s, msg)
+                flush_side_effects(mut s)
+                act
+            },
+            { mut s, ev, _ =>
+                let act = on_key(mut s, ev)
+                flush_side_effects(mut s)
+                act
+            },
+        )
+        if status == 0 { 0 } else { 1 }
+    }
+}
+
+test "tui renders split editor, aligned results sidebar, and status bar total" {
+    let state = State { nb: muni.Notebook.new("Budget", .None, muni.SAMPLE_NOTE) }
+    let app = tui.TestApp.new<Msg>(80, 14)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("Muni")
+    assert app.contains("Budget")
+    assert app.contains("flights = $420")
+    assert app.contains("$420")
+    assert app.contains("$450")
+    assert app.contains("$1,177")
+    assert app.contains("Total: $1,070")
+}
+
+test "tui typing star converts to times sign and updates live result" {
+    let state = State { nb: muni.Notebook.new("Scratch", .None, "10 ") }
+    state.nb.tabs[0].move_end()
+    let _ = on_key(mut state, terminal.Event.Key { code: '*', mods: 0, kind: 1 })
+    let _ = on_key(mut state, terminal.Event.Key { code: ' ', mods: 0, kind: 1 })
+    let _ = on_key(mut state, terminal.Event.Key { code: '6', mods: 0, kind: 1 })
+
+    let app = tui.TestApp.new<Msg>(60, 10)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("10 × 6")
+    assert app.contains("60")
+    assert app.contains("Total: 60")
+}
+
+test "tui new tab, copy line result, and copy total update state and view" {
+    let state = State { nb: muni.Notebook.new("Note", .None, "$25 + $75") }
+    let _ = update(mut state, .CopyLine(0))
+    assert state.nb.last_copied == "$100"
+    assert state.pending_clipboard == .Some("$100")
+
+    let _ = update(mut state, .CopyTotal)
+    assert state.nb.last_copied == "$100"
+
+    let _ = on_key(mut state, terminal.Event.Key { code: 't', mods: terminal.MOD_CTRL, kind: 1 })
+    assert state.nb.tabs.len() == 2
+    assert state.nb.active == 1
+
+    let app = tui.TestApp.new<Msg>(80, 10)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("Untitled 2")
+    assert app.contains("Total: 0")
+}

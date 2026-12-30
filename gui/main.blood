@@ -1,0 +1,440 @@
+/// Native GPU desktop GUI for the Muni notepad calculator (`pkg/ui` + `pkg/ui/app`).
+namespace muni_gui
+
+@derive(Eq, Show)
+pub enum Msg {
+    SelectTab(u64)
+    NewTab
+    CloseTab
+    FocusLine(u64)
+    EditLine { row: u64, text: str }
+    InsertLineAfter
+    DeleteCurrentLine
+    MoveUp
+    MoveDown
+    CopyLine(u64)
+    CopyTotal
+    Save
+    Quit
+}
+
+pub struct State {
+    pub nb: muni.Notebook
+    pub pending_clipboard: Option<str> = .None
+    pub pending_save: bool = false
+}
+
+priv fn span_color(kind: muni.HighlightKind) -> ui.Color {
+    match kind {
+        .Plain => ui.Color.srgb(230u8, 237u8, 243u8, 1.0)
+        .Number => ui.Color.srgb(121u8, 192u8, 255u8, 1.0)
+        .Currency => ui.Color.srgb(86u8, 211u8, 100u8, 1.0)
+        .Percent => ui.Color.srgb(227u8, 179u8, 65u8, 1.0)
+        .Operator => ui.Color.srgb(255u8, 123u8, 114u8, 1.0)
+        .Paren => ui.Color.srgb(210u8, 168u8, 255u8, 1.0)
+        .VariableDef => ui.Color.srgb(88u8, 166u8, 255u8, 1.0)
+        .VariableRef => ui.Color.srgb(165u8, 214u8, 255u8, 1.0)
+        .Aggregate => ui.Color.srgb(188u8, 140u8, 255u8, 1.0)
+        .Comment => ui.Color.srgb(139u8, 148u8, 158u8, 1.0)
+    }
+}
+
+priv fn draw_highlighted_row(mut v: ui.View<Msg>, line: str, mono_font: ui.Font, muted: ui.StyleId) {
+    let spans = muni.highlight_line(line)
+    if spans.is_empty() {
+        v.text("empty", " ", muted)
+        return
+    }
+    v.row("spans", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 0.0 }) { mut v =>
+        for i in 0..spans.len() {
+            let sp = spans[i]
+            let seg: view str = line[sp.start..sp.end]
+            let face = if sp.kind is .VariableDef | .Aggregate { ui.FACE_SEMIBOLD } else { mono_font.face }
+            let st = v.style(ui.Style {
+                color: .Some(span_color(sp.kind))
+                font: ui.Font.sized(14.0, face)
+            })
+            v.text("s$i", seg.to_owned(), st)
+        }
+    }
+}
+
+/// Declarative UI view for the Muni calculator window.
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let bg_editor = ui.Color.srgb(13u8, 17u8, 23u8, 1.0)
+    let bg_sidebar = ui.Color.srgb(18u8, 23u8, 31u8, 1.0)
+    let bg_chrome = ui.Color.srgb(22u8, 27u8, 34u8, 1.0)
+    let bg_active = ui.Color.srgb(28u8, 35u8, 46u8, 1.0)
+    let bg_hover = ui.Color.srgb(36u8, 44u8, 56u8, 1.0)
+    let bg_pressed = ui.Color.srgb(48u8, 58u8, 74u8, 1.0)
+    let border_col = ui.Color.srgb(48u8, 54u8, 61u8, 1.0)
+    let emerald = ui.Color.srgb(86u8, 211u8, 100u8, 1.0)
+    let bright_green = ui.Color.srgb(126u8, 231u8, 135u8, 1.0)
+
+    let root_st = v.style(ui.Style { bg: .Some(bg_editor) })
+    let topbar_st = v.style(ui.Style {
+        bg: .Some(bg_chrome)
+        pad: ui.Insets.xy(14.0, 6.0)
+        border_w: 1.0
+        border: .Some(border_col)
+    })
+    let status_st = v.style(ui.Style {
+        bg: .Some(bg_chrome)
+        pad: ui.Insets.xy(14.0, 8.0)
+        border_w: 1.0
+        border: .Some(border_col)
+    })
+    let brand_st = v.style(ui.Style {
+        color: .Some(bright_green)
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+    })
+    let mono_font = ui.Font.sized(14.0, ui.FACE_MONO)
+    let result_font = ui.Font.aligned(14.0, ui.FACE_TABULAR_MONO, .Right)
+    let muted_st = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
+    let status_msg_st = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+    let row_idle_st = v.style(ui.Style {
+        bg: .Some(bg_editor)
+        hover_bg: .Some(bg_active)
+        pad: ui.Insets.xy(14.0, 5.0)
+    })
+    let row_active_st = v.style(ui.Style {
+        bg: .Some(bg_active)
+        pad: ui.Insets.xy(10.0, 3.0)
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(bg_active)
+        color: .Some(t.text)
+        font: mono_font
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    let sidebar_cell_st = v.style(ui.Style {
+        bg: .Some(bg_sidebar)
+        hover_bg: .Some(bg_hover)
+        pressed_bg: .Some(bg_pressed)
+        pad: ui.Insets.xy(14.0, 5.0)
+    })
+    let sidebar_empty_st = v.style(ui.Style {
+        bg: .Some(bg_sidebar)
+        pad: ui.Insets.xy(14.0, 5.0)
+    })
+    let result_text_st = v.style(ui.Style {
+        color: .Some(emerald)
+        font: result_font
+    })
+    let total_pill_st = v.style(ui.Style {
+        bg: .Some(bg_active)
+        hover_bg: .Some(bg_hover)
+        pressed_bg: .Some(bg_pressed)
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 4.0)
+    })
+    let total_text_st = v.style(ui.Style {
+        color: .Some(bright_green)
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+    })
+    let tool_btn = ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, radius: 6.0 }
+
+    let tab = s.nb.tabs[s.nb.active]
+    let tab_labels: Vec<str> = Vec.with_capacity(s.nb.tabs.len())
+    for item in s.nb.tabs {
+        if item.dirty {
+            tab_labels.push("${item.title} *")
+        } else {
+            tab_labels.push(item.title.clone())
+        }
+    }
+
+    v.col("root", ui.Box { h: .Fill, gap: 0.0, style: root_st }) { mut v =>
+        // Global keyboard shortcuts (macOS Cmd and Linux/Windows Ctrl).
+        v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods { cmd: true }, .NewTab)
+        v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods { ctrl: true }, .NewTab)
+        v.key(ui.KeyIn.Char { ch: 'w' }, ui.Mods { cmd: true }, .CloseTab)
+        v.key(ui.KeyIn.Char { ch: 'w' }, ui.Mods { ctrl: true }, .CloseTab)
+        v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { cmd: true }, .Save)
+        v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { ctrl: true }, .Save)
+        v.key(ui.KeyIn.Char { ch: 'q' }, ui.Mods { cmd: true }, .Quit)
+        v.key(ui.KeyIn.Char { ch: 'q' }, ui.Mods { ctrl: true }, .Quit)
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .InsertLineAfter)
+        v.key(ui.KeyIn.Up, ui.Mods {}, .MoveUp)
+        v.key(ui.KeyIn.Down, ui.Mods {}, .MoveDown)
+
+        // Top tab bar and quick actions
+        v.row("topbar", ui.Box { h: .Hug, align: .Center, gap: 10.0, style: topbar_st }) { mut v =>
+            v.text("brand", "Muni", brand_st)
+            ui.kit.tabs(mut v, "tabs", tab_labels, s.nb.active, .Pill, .Dark) { idx => Msg.SelectTab(idx) }
+            ui.kit.button(mut v, "new_tab", "+", tool_btn, .Dark, .NewTab)
+            v.space()
+            ui.kit.button(mut v, "add_line", "+ Line", tool_btn, .Dark, .InsertLineAfter)
+            ui.kit.button(mut v, "del_line", "- Line", tool_btn, .Dark, .DeleteCurrentLine)
+            ui.kit.button(mut v, "save_btn", "Save", tool_btn, .Dark, .Save)
+        }
+
+        // Scrollable split notepad area: left editor aligned row-for-row with right results sidebar
+        v.scroll("body", ui.Box { h: .Fill, gap: 0.0 }) { mut v =>
+            for row in 0..tab.lines.len() {
+                let is_active = row == tab.cursor_row
+                let line = tab.lines[row]
+                let res_text = if row < tab.eval.lines.len() {
+                    tab.eval.lines[row].formatted
+                } else {
+                    ""
+                }
+                v.row_ix(row, ui.Box { h: .Hug, align: .Center, gap: 0.0 }) { mut v =>
+                    if is_active {
+                        v.row("editor", ui.Box { w: .Fill, h: .Hug, align: .Center, style: row_active_st }) { mut v =>
+                            let r = row
+                            v.field(
+                                "edit",
+                                "Line ${row + 1}",
+                                line,
+                                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_st },
+                                { move next => Msg.EditLine { row: r, text: move next } },
+                            )
+                        }
+                    } else {
+                        v.row("editor", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: row_idle_st }) { mut v =>
+                            v.on_click(.FocusLine(row))
+                            draw_highlighted_row(mut v, line, mono_font, muted_st)
+                        }
+                    }
+
+                    // Right sidebar aligned to this line (click to copy)
+                    if !res_text.is_empty() {
+                        v.row("result", ui.Box {
+                            w: .Fixed { pt: 200.0 }
+                            h: .Fixed { pt: 36.0 }
+                            align: .Center
+                            justify: .End
+                            style: sidebar_cell_st
+                        }) { mut v =>
+                            v.on_click(.CopyLine(row))
+                            v.text("val", res_text, result_text_st)
+                        }
+                    } else {
+                        v.row("result", ui.Box {
+                            w: .Fixed { pt: 200.0 }
+                            h: .Fixed { pt: 36.0 }
+                            align: .Center
+                            style: sidebar_empty_st
+                        }) { mut v =>
+                            v.text("blank", " ", muted_st)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom status bar with clickable running Total
+        v.row("statusbar", ui.Box { h: .Hug, align: .Center, gap: 12.0, style: status_st }) { mut v =>
+            v.row("total_btn", ui.Box { w: .Hug, h: .Hug, align: .Center, style: total_pill_st }) { mut v =>
+                v.on_click(.CopyTotal)
+                v.text("total_val", "Total: ${tab.eval.total_formatted}", total_text_st)
+            }
+            if !s.nb.status_msg.is_empty() {
+                v.text("status_msg", s.nb.status_msg, status_msg_st)
+            }
+            v.space()
+            v.text("hints", "⌘T New Tab · ⌘S Save · Click result or Total to copy", muted_st)
+        }
+    }
+}
+
+/// Pure state transition handler for `ui.app.Runner` and headless tests.
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let idx = s.nb.active
+    match move msg {
+        .SelectTab(t) => s.nb.select_tab(t)
+        .NewTab => s.nb.new_tab()
+        .CloseTab => s.nb.close_tab(idx)
+        .FocusLine(row) => {
+            if row < s.nb.tabs[idx].lines.len() {
+                s.nb.tabs[idx].cursor_row = row
+                s.nb.tabs[idx].cursor_col = s.nb.tabs[idx].lines[row].len()
+            }
+        }
+        .EditLine { row, text } => {
+            if row < s.nb.tabs[idx].lines.len() {
+                let formatted = muni.auto_format_line(text)
+                s.nb.tabs[idx].cursor_row = row
+                s.nb.tabs[idx].cursor_col = formatted.len()
+                s.nb.tabs[idx].lines[row] = formatted
+                s.nb.tabs[idx].dirty = true
+                s.nb.tabs[idx].recompute()
+            }
+        }
+        .InsertLineAfter => {
+            s.nb.tabs[idx].move_end()
+            s.nb.tabs[idx].insert_newline()
+        }
+        .DeleteCurrentLine => {
+            let cur = s.nb.tabs[idx].cursor_row
+            if s.nb.tabs[idx].lines.len() > 1 {
+                let next: Vec<str> = Vec.with_capacity(s.nb.tabs[idx].lines.len() - 1)
+                for i in 0..s.nb.tabs[idx].lines.len() {
+                    if i != cur {
+                        next.push(s.nb.tabs[idx].lines[i].clone())
+                    }
+                }
+                s.nb.tabs[idx].lines = move next
+                if s.nb.tabs[idx].cursor_row >= s.nb.tabs[idx].lines.len() {
+                    s.nb.tabs[idx].cursor_row = s.nb.tabs[idx].lines.len() - 1
+                }
+                s.nb.tabs[idx].dirty = true
+                s.nb.tabs[idx].recompute()
+            } else {
+                s.nb.tabs[idx].lines[0] = ""
+                s.nb.tabs[idx].cursor_col = 0
+                s.nb.tabs[idx].dirty = true
+                s.nb.tabs[idx].recompute()
+            }
+        }
+        .MoveUp => s.nb.tabs[idx].move_up()
+        .MoveDown => s.nb.tabs[idx].move_down()
+        .CopyLine(row) => {
+            if s.nb.copy_line_result(row) is .Some(val) {
+                s.pending_clipboard = .Some(val)
+            }
+        }
+        .CopyTotal => {
+            let val = s.nb.copy_total()
+            s.pending_clipboard = .Some(val)
+        }
+        .Save => s.pending_save = true
+        .Quit => cmds.quit()
+    }
+}
+
+priv fn read_note_file(path: str) -> (str, str) needs { std.sys.Fs } {
+    try {
+        (std.sys.Fs.read_text(path)?, "Opened $path")
+    } catch {
+        std.sys.IoError { .. } => ("# $path\n", "New file: $path")
+        std.Malformed { .. } => ("# $path (non-UTF-8)\n", "Invalid UTF-8 in $path")
+    }
+}
+
+priv fn load_initial_notebook(args: [str]) -> muni.Notebook needs { std.sys.Fs } {
+    if args.is_empty() {
+        return muni.Notebook.new("Untitled 1", .None, muni.SAMPLE_NOTE)
+    }
+    let first = args[0]
+    let (first_text, first_msg) = read_note_file(first)
+    let nb = muni.Notebook.new(first, .Some(first.clone()), first_text)
+    nb.status_msg = first_msg
+    for i in 1..args.len() {
+        let p = args[i]
+        let (txt, _) = read_note_file(p)
+        nb.tabs.push(muni.NoteTab.from_text(p, .Some(p.clone()), txt))
+    }
+    nb
+}
+
+priv fn flush_host_effects(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    if s.pending_clipboard is .Some(text) {
+        let copied = false
+        let _ = r.with_window(ui.app.MAIN) { mut win =>
+            copied = win.clipboard_write(text)
+        }
+        if !copied {
+            s.nb.status_msg = "Copied $text (local)"
+        }
+        s.pending_clipboard = .None
+    }
+    if s.pending_save {
+        s.pending_save = false
+        let idx = s.nb.active
+        let path: str = match s.nb.tabs[idx].path {
+            .Some(p) => p.clone()
+            .None => "muni-note.txt"
+        }
+        let body = s.nb.tabs[idx].to_text()
+        let saved: bool = try {
+            std.sys.write_text(path, body)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if saved {
+            s.nb.tabs[idx].path = .Some(path.clone())
+            s.nb.tabs[idx].dirty = false
+            s.nb.status_msg = "Saved $path"
+        } else {
+            s.nb.status_msg = "Failed to save $path"
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host } {
+        let args = std.os.args()
+        let state = State { nb: load_initial_notebook(args) }
+        let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer runner.close()
+
+        let opened = false
+        while runner.next(
+            mut state,
+            { s, mut sh =>
+                let tab = s.nb.tabs[s.nb.active]
+                let dirty = if tab.dirty { " •" } else { "" }
+                sh.window(ui.app.MAIN, "Muni — ${tab.title}$dirty", 860.0, 560.0)
+            },
+            { _, s, mut v => draw(s, mut v) },
+            { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) },
+        ) {
+            opened = true
+            flush_host_effects(mut runner, mut state)
+        }
+        if opened { 0 } else { 2 }
+    }
+}
+
+priv fn on_test(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move msg, mut cmds)
+    move cmds
+}
+
+test "gui headless scene lays out topbar, split notepad body, sidebar, and status bar" {
+    let state = State { nb: muni.Notebook.new("Budget", .None, muni.SAMPLE_NOTE) }
+    let scene = ui.Scene.open<Msg>(256, 860.0, 560.0)
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+
+    let root = ui.key("root")
+    assert scene.rect_of(root.child("topbar")) is .Some(_)
+    assert scene.rect_of(root.child("body")) is .Some(_)
+    assert scene.rect_of(root.child("statusbar")) is .Some(_)
+    assert scene.rect_of(root.child("statusbar").child("total_btn")) is .Some(_)
+}
+
+test "gui editing auto-formats star to times sign, updates total, and copies results" {
+    let state = State { nb: muni.Notebook.new("Scratch", .None, "10 + 5\n20") }
+    let scene = ui.Scene.open<Msg>(256, 860.0, 560.0)
+    scene.prefer(.Instant)
+    let shell = ui.Window.headless(.Dark)
+    let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
+
+    ui.dispatch_with(mut scene, mut state, .EditLine { row: 0, text: "$15 * 4" }, draw, on_test)
+    assert state.nb.tabs[0].lines[0] == "$15 × 4"
+    assert state.nb.tabs[0].eval.lines[0].formatted == "$60"
+    assert state.nb.tabs[0].eval.total_formatted == "$80"
+
+    ui.dispatch_with(mut scene, mut state, .CopyLine(0), draw, on_test)
+    assert state.nb.last_copied == "$60"
+    assert state.pending_clipboard == .Some("$60")
+
+    ui.dispatch_with(mut scene, mut state, .CopyTotal, draw, on_test)
+    assert state.nb.last_copied == "$80"
+    assert state.pending_clipboard == .Some("$80")
+
+    ui.dispatch_with(mut scene, mut state, .NewTab, draw, on_test)
+    assert state.nb.tabs.len() == 2
+    assert state.nb.active == 1
+
+    ui.dispatch_with(mut scene, mut state, .CloseTab, draw, on_test)
+    assert state.nb.tabs.len() == 1
+    assert state.nb.active == 0
+}

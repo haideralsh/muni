@@ -1,0 +1,326 @@
+/// Core value model, exact decimal arithmetic, and result formatting for the Muni calculator.
+namespace muni
+
+/// Supported currency prefixes (`$`, `€`, `£`, `¥`).
+@derive(Copy, Eq, Hash, Show)
+pub enum Currency {
+    Usd
+    Eur
+    Gbp
+    Jpy
+}
+
+/// Returns the UTF-8 symbol for a currency.
+pub fn Currency.symbol(c: Currency) -> str {
+    match c {
+        .Usd => "$"
+        .Eur => "€"
+        .Gbp => "£"
+        .Jpy => "¥"
+    }
+}
+
+/// Unit attached to a calculated value.
+@derive(Copy, Eq, Hash, Show)
+pub enum Unit {
+    Plain
+    Currency(Currency)
+    Percent
+}
+
+/// A calculated Muni value: an exact base-10 `Decimal` paired with a `Unit`.
+@derive(Copy, Eq, Show)
+pub struct Value {
+    pub amount: decimal.Decimal
+    pub unit: Unit = .Plain
+}
+
+/// Evaluation error raised internally when a line cannot produce a value.
+@derive(Copy, Eq, Show)
+pub enum EvalError {
+    Syntax
+    UndefinedVar
+    DivByZero
+    IncompatibleUnits
+    Overflow
+    NoPrev
+    InvalidPower
+}
+
+pub fn Value.plain(amount: decimal.Decimal) -> Value {
+    Value { amount, unit: .Plain }
+}
+
+pub fn Value.currency(amount: decimal.Decimal, c: Currency) -> Value {
+    Value { amount, unit: .Currency(c) }
+}
+
+pub fn Value.percent(amount: decimal.Decimal) -> Value {
+    Value { amount, unit: .Percent }
+}
+
+/// Converts a plain numeric value into a percentage (postfix `%`).
+pub fn make_percent(v: Value) -> Value fails { EvalError } {
+    match v.unit {
+        .Plain => Value { amount: v.amount, unit: .Percent }
+        .Currency(_) | .Percent => fail .IncompatibleUnits
+    }
+}
+
+/// Unary negation preserving unit.
+pub fn neg_value(v: Value) -> Value {
+    Value { amount: v.amount.neg(), unit: v.unit }
+}
+
+/// Computes `pct / 100` as an exact `Decimal`.
+priv fn pct_ratio(pct: decimal.Decimal) -> decimal.Decimal fails { EvalError } {
+    pct.checked_div(decimal.Decimal.ONE_HUNDRED) catch {
+        std.DivByZero {} => fail .DivByZero
+        std.Overflow {} => fail .Overflow
+    }
+}
+
+/// Computes `a + b` under Muni unit and percentage rules.
+pub fn add_values(a: Value, b: Value) -> Value fails { EvalError } {
+    match a.unit {
+        .Plain => match b.unit {
+            .Plain => Value.plain(dec_add(a.amount, b.amount)?)
+            .Currency(c) => Value.currency(dec_add(a.amount, b.amount)?, c)
+            .Percent => pct_on(b, a)?
+        }
+        .Currency(c1) => match b.unit {
+            .Plain => Value.currency(dec_add(a.amount, b.amount)?, c1)
+            .Currency(c2) => {
+                if c1 != c2 { fail .IncompatibleUnits }
+                Value.currency(dec_add(a.amount, b.amount)?, c1)
+            }
+            .Percent => pct_on(b, a)?
+        }
+        .Percent => match b.unit {
+            .Percent => Value.percent(dec_add(a.amount, b.amount)?)
+            .Plain | .Currency(_) => fail .IncompatibleUnits
+        }
+    }
+}
+
+/// Computes `a - b` under Muni unit and percentage rules.
+pub fn sub_values(a: Value, b: Value) -> Value fails { EvalError } {
+    match a.unit {
+        .Plain => match b.unit {
+            .Plain => Value.plain(dec_sub(a.amount, b.amount)?)
+            .Currency(c) => Value.currency(dec_sub(a.amount, b.amount)?, c)
+            .Percent => pct_off(b, a)?
+        }
+        .Currency(c1) => match b.unit {
+            .Plain => Value.currency(dec_sub(a.amount, b.amount)?, c1)
+            .Currency(c2) => {
+                if c1 != c2 { fail .IncompatibleUnits }
+                Value.currency(dec_sub(a.amount, b.amount)?, c1)
+            }
+            .Percent => pct_off(b, a)?
+        }
+        .Percent => match b.unit {
+            .Percent => Value.percent(dec_sub(a.amount, b.amount)?)
+            .Plain | .Currency(_) => fail .IncompatibleUnits
+        }
+    }
+}
+
+/// Computes `a * b` under Muni unit and percentage rules.
+pub fn mul_values(a: Value, b: Value) -> Value fails { EvalError } {
+    match a.unit {
+        .Plain => match b.unit {
+            .Plain => Value.plain(dec_mul(a.amount, b.amount)?)
+            .Currency(c) => Value.currency(dec_mul(a.amount, b.amount)?, c)
+            .Percent => pct_of(b, a)?
+        }
+        .Currency(c) => match b.unit {
+            .Plain => Value.currency(dec_mul(a.amount, b.amount)?, c)
+            .Percent => pct_of(b, a)?
+            .Currency(_) => fail .IncompatibleUnits
+        }
+        .Percent => match b.unit {
+            .Plain | .Currency(_) | .Percent => pct_of(a, b)?
+        }
+    }
+}
+
+/// Computes `a / b` under Muni unit and currency rules.
+pub fn div_values(a: Value, b: Value) -> Value fails { EvalError } {
+    if b.amount.is_zero() { fail .DivByZero }
+    match a.unit {
+        .Plain => match b.unit {
+            .Plain => Value.plain(dec_div(a.amount, b.amount)?)
+            .Currency(_) => fail .IncompatibleUnits
+            .Percent => {
+                let r = pct_ratio(b.amount)?
+                Value.plain(dec_div(a.amount, r)?)
+            }
+        }
+        .Currency(c1) => match b.unit {
+            .Plain => Value.currency(dec_div(a.amount, b.amount)?, c1)
+            .Currency(c2) => {
+                if c1 != c2 { fail .IncompatibleUnits }
+                Value.plain(dec_div(a.amount, b.amount)?)
+            }
+            .Percent => {
+                let r = pct_ratio(b.amount)?
+                Value.currency(dec_div(a.amount, r)?, c1)
+            }
+        }
+        .Percent => match b.unit {
+            .Plain => Value.percent(dec_div(a.amount, b.amount)?)
+            .Percent => Value.plain(dec_div(a.amount, b.amount)?)
+            .Currency(_) => fail .IncompatibleUnits
+        }
+    }
+}
+
+/// Computes `a mod b` (truncated division remainder; unitless numbers only).
+pub fn mod_values(a: Value, b: Value) -> Value fails { EvalError } {
+    if !(a.unit is .Plain) || !(b.unit is .Plain) { fail .IncompatibleUnits }
+    if b.amount.is_zero() { fail .DivByZero }
+    let rem = a.amount.checked_rem(b.amount) catch {
+        std.DivByZero {} => fail .DivByZero
+    }
+    Value.plain(rem)
+}
+
+/// Computes `a ^ b` (exponent must be unitless; exact for integer exponents, `f64.pow` for fractional).
+pub fn pow_values(a: Value, b: Value) -> Value fails { EvalError } {
+    if !(b.unit is .Plain) { fail .IncompatibleUnits }
+    if b.amount.is_integer() {
+        let exp = b.amount.to_i64_trunc() catch {
+            std.Overflow {} => fail .Overflow
+        }
+        let amount = dec_pow_int(a.amount, exp)?
+        return Value { amount, unit: a.unit }
+    }
+    let base_f = a.amount.to_f64()
+    let exp_f = b.amount.to_f64()
+    if base_f < 0.0f64 { fail .InvalidPower }
+    if base_f == 0.0f64 && exp_f < 0.0f64 { fail .DivByZero }
+    let res_f = std.f64.pow(base_f, exp_f)
+    if !res_f.is_finite() { fail .Overflow }
+    let amount = decimal.Decimal.from_f64(res_f) catch {
+        std.Malformed { .. } => fail .InvalidPower
+        std.Overflow {} => fail .Overflow
+    }
+    Value { amount, unit: a.unit }
+}
+
+/// Computes `p% of x`.
+pub fn pct_of(pct: Value, base: Value) -> Value fails { EvalError } {
+    if !(pct.unit is .Percent) { fail .IncompatibleUnits }
+    let ratio = pct_ratio(pct.amount)?
+    let amount = dec_mul(base.amount, ratio)?
+    Value { amount, unit: base.unit }
+}
+
+/// Computes `p% on x` (`x + (p / 100) * x`).
+pub fn pct_on(pct: Value, base: Value) -> Value fails { EvalError } {
+    if !(pct.unit is .Percent) { fail .IncompatibleUnits }
+    let delta = pct_of(pct, base)?
+    let amount = dec_add(base.amount, delta.amount)?
+    Value { amount, unit: base.unit }
+}
+
+/// Computes `p% off x` (`x - (p / 100) * x`).
+pub fn pct_off(pct: Value, base: Value) -> Value fails { EvalError } {
+    if !(pct.unit is .Percent) { fail .IncompatibleUnits }
+    let delta = pct_of(pct, base)?
+    let amount = dec_sub(base.amount, delta.amount)?
+    Value { amount, unit: base.unit }
+}
+
+priv fn dec_add(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { EvalError } {
+    a.checked_add(b) catch { std.Overflow {} => fail .Overflow }
+}
+
+priv fn dec_sub(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { EvalError } {
+    a.checked_sub(b) catch { std.Overflow {} => fail .Overflow }
+}
+
+priv fn dec_mul(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { EvalError } {
+    a.checked_mul(b) catch { std.Overflow {} => fail .Overflow }
+}
+
+priv fn dec_div(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { EvalError } {
+    a.checked_div(b) catch {
+        std.DivByZero {} => fail .DivByZero
+        std.Overflow {} => fail .Overflow
+    }
+}
+
+priv fn dec_pow_int(base: decimal.Decimal, exp: i64) -> decimal.Decimal fails { EvalError } {
+    if exp == 0 { return decimal.Decimal.ONE }
+    if exp < 0 {
+        if base.is_zero() { fail .DivByZero }
+        let abs_exp: u64 = std.i64.unsigned_abs(exp)
+        let denom = dec_pow_u64(base, abs_exp)?
+        return dec_div(decimal.Decimal.ONE, denom)?
+    }
+    dec_pow_u64(base, exp.to_u64())?
+}
+
+priv fn dec_pow_u64(base: decimal.Decimal, exp: u64) -> decimal.Decimal fails { EvalError } {
+    let acc = decimal.Decimal.ONE
+    let factor = base
+    let e = exp
+    while e > 0 {
+        if (e & 1) == 1 {
+            acc = dec_mul(acc, factor)?
+        }
+        e >>= 1
+        if e > 0 {
+            factor = dec_mul(factor, factor)?
+        }
+    }
+    acc
+}
+
+/// Formats a `Decimal` with thousands commas and up to 10 fractional digits (trailing zeros omitted).
+pub fn format_decimal_grouped(d: decimal.Decimal) -> str {
+    let rounded = d.round_dp_with(10u8, .HalfAwayFromZero) catch {
+        std.Overflow {} => d
+    }
+    let clean = rounded.normalize()
+    let raw = clean.to_str()
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    let start: u64 = 0
+    if raw.len() > 0 && raw.byte(0) == '-' {
+        out.push_byte('-')
+        start = 1
+    }
+    let dot_pos = raw.find(".") catch { NotFound {} => raw.len() }
+    let int_len = dot_pos - start
+    for i in 0..int_len {
+        if i > 0 && (int_len - i) % 3 == 0 {
+            out.push_byte(',')
+        }
+        out.push_byte(raw.byte(start + i))
+    }
+    if dot_pos < raw.len() {
+        // Trim any residual trailing zeros after the decimal point.
+        let end = raw.len()
+        while end > dot_pos + 1 && raw.byte(end - 1) == '0' {
+            end -= 1
+        }
+        if end > dot_pos + 1 {
+            for j in dot_pos..end {
+                out.push_byte(raw.byte(j))
+            }
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => raw }
+}
+
+/// Formats a Muni `Value` according to the Muni specification (`$1,234.56`, `$-50`, `12.5%`, `0.3333333333`).
+pub fn format_value(v: Value) -> str {
+    let num = format_decimal_grouped(v.amount)
+    match v.unit {
+        .Plain => num
+        .Currency(c) => "${c.symbol()}$num"
+        .Percent => "$num%"
+    }
+}

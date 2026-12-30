@@ -1,0 +1,393 @@
+/// Recursive-descent expression parser and line-by-line document evaluator for Muni.
+namespace muni
+
+/// Result for a single line in an evaluated Muni document.
+@derive(Eq, Show)
+pub struct LineResult {
+    pub line_index: u64
+    pub value: Option<Value>
+    pub formatted: str
+    pub from_aggregate: bool
+}
+
+/// Evaluation output for an entire Muni document.
+@derive(Eq, Show)
+pub struct DocResult {
+    pub lines: Vec<LineResult>
+    pub total: Value
+    pub total_formatted: str
+}
+
+/// Variable binding storing both value and whether it depended on an aggregate.
+@derive(Copy, Eq, Show)
+priv struct VarBinding {
+    value: Value
+    from_aggregate: bool
+}
+
+/// Currency-tracking lattice for aggregates (`=sum`, `=avg`, `=subtotal`).
+@derive(Copy, Eq, Show)
+priv enum AggUnit {
+    Empty
+    Plain
+    Currency(Currency)
+    Percent
+    Mixed
+}
+
+priv fn combine_agg_unit(acc: AggUnit, u: Unit) -> AggUnit {
+    match acc {
+        .Empty => match u {
+            .Plain => .Plain
+            .Currency(c) => .Currency(c)
+            .Percent => .Percent
+        }
+        .Plain => match u {
+            .Plain => .Plain
+            .Currency(c) => .Currency(c)
+            .Percent => .Mixed
+        }
+        .Currency(c1) => match u {
+            .Plain => .Currency(c1)
+            .Currency(c2) => if c1 == c2 { .Currency(c1) } else { .Mixed }
+            .Percent => .Mixed
+        }
+        .Percent => match u {
+            .Percent => .Percent
+            .Plain | .Currency(_) => .Mixed
+        }
+        .Mixed => .Mixed
+    }
+}
+
+priv fn resolve_agg_unit(u: AggUnit) -> Unit {
+    match u {
+        .Empty | .Plain | .Mixed => .Plain
+        .Currency(c) => .Currency(c)
+        .Percent => .Percent
+    }
+}
+
+@derive(Copy, Eq)
+priv struct Accumulator {
+    sum: decimal.Decimal = decimal.Decimal.ZERO
+    count: u64 = 0
+    unit: AggUnit = .Empty
+}
+
+priv fn Accumulator.add(mut a: Accumulator, v: Value) {
+    let next_sum = a.sum.checked_add(v.amount) catch { std.Overflow {} => return }
+    a.sum = next_sum
+    a.count += 1
+    a.unit = combine_agg_unit(a.unit, v.unit)
+}
+
+priv fn Accumulator.sum_value(a: Accumulator) -> Value {
+    if a.count == 0 { return Value.plain(decimal.Decimal.ZERO) }
+    Value { amount: a.sum, unit: resolve_agg_unit(a.unit) }
+}
+
+priv fn Accumulator.avg_value(a: Accumulator) -> Value fails { EvalError } {
+    if a.count == 0 { return Value.plain(decimal.Decimal.ZERO) }
+    let denom = decimal.Decimal.from_u64(a.count)
+    let avg = a.sum.checked_div(denom) catch {
+        std.DivByZero {} => fail .DivByZero
+        std.Overflow {} => fail .Overflow
+    }
+    Value { amount: avg, unit: resolve_agg_unit(a.unit) }
+}
+
+/// Shared evaluation environment across lines in a document.
+priv struct EvalEnv {
+    vars: Map<str, VarBinding>
+    total: Accumulator
+    subtotal: Accumulator
+    prev: Option<Value>
+}
+
+/// Per-line recursive-descent parser state.
+priv struct Parser {
+    src: str
+    toks: Vec<Token>
+    pos: u64
+    used_agg: bool
+    used_subtotal: bool
+}
+
+priv fn Parser.peek(p: Parser) -> Option<Token> {
+    if p.pos < p.toks.len() { .Some(p.toks[p.pos]) } else { .None }
+}
+
+priv fn Parser.token_text(p: Parser, tok: Token) -> str {
+    let v: view str = p.src[tok.start..tok.end]
+    v.to_owned()
+}
+
+/// Precedence 6 (lowest): `+`, `-`, `on`, `off` (left-associative).
+priv fn parse_additive(mut p: Parser, env: EvalEnv) -> Value fails { EvalError } {
+    let lhs = parse_multiplicative(mut p, env)?
+    while p.peek() is .Some(tok) {
+        match tok.kind {
+            .Plus => {
+                p.pos += 1
+                let rhs = parse_multiplicative(mut p, env)?
+                lhs = add_values(lhs, rhs)?
+            }
+            .Minus => {
+                p.pos += 1
+                let rhs = parse_multiplicative(mut p, env)?
+                lhs = sub_values(lhs, rhs)?
+            }
+            .Word => {
+                let kw = std.text.ascii_lower_str(p.token_text(tok))
+                if kw == "on" {
+                    p.pos += 1
+                    let rhs = parse_multiplicative(mut p, env)?
+                    lhs = pct_on(lhs, rhs)?
+                } else if kw == "off" {
+                    p.pos += 1
+                    let rhs = parse_multiplicative(mut p, env)?
+                    lhs = pct_off(lhs, rhs)?
+                } else {
+                    break
+                }
+            }
+            _ => break
+        }
+    }
+    lhs
+}
+
+/// Precedence 5: `*`/`×`, `/`, `mod`, `of` (left-associative).
+priv fn parse_multiplicative(mut p: Parser, env: EvalEnv) -> Value fails { EvalError } {
+    let lhs = parse_power(mut p, env)?
+    while p.peek() is .Some(tok) {
+        match tok.kind {
+            .Star => {
+                p.pos += 1
+                let rhs = parse_power(mut p, env)?
+                lhs = mul_values(lhs, rhs)?
+            }
+            .Slash => {
+                p.pos += 1
+                let rhs = parse_power(mut p, env)?
+                lhs = div_values(lhs, rhs)?
+            }
+            .Word => {
+                let kw = std.text.ascii_lower_str(p.token_text(tok))
+                if kw == "mod" {
+                    p.pos += 1
+                    let rhs = parse_power(mut p, env)?
+                    lhs = mod_values(lhs, rhs)?
+                } else if kw == "of" {
+                    p.pos += 1
+                    let rhs = parse_power(mut p, env)?
+                    lhs = pct_of(lhs, rhs)?
+                } else {
+                    break
+                }
+            }
+            _ => break
+        }
+    }
+    lhs
+}
+
+/// Precedence 4: `^` (right-associative).
+priv fn parse_power(mut p: Parser, env: EvalEnv) -> Value fails { EvalError } {
+    let lhs = parse_unary(mut p, env)?
+    if p.peek() is .Some(tok) && tok.kind is .Caret {
+        p.pos += 1
+        let rhs = parse_power(mut p, env)?
+        return pow_values(lhs, rhs)?
+    }
+    lhs
+}
+
+/// Precedence 3: unary negation `-`.
+priv fn parse_unary(mut p: Parser, env: EvalEnv) -> Value fails { EvalError } {
+    if p.peek() is .Some(tok) && tok.kind is .Minus {
+        p.pos += 1
+        let inner = parse_unary(mut p, env)?
+        return neg_value(inner)
+    }
+    parse_postfix(mut p, env)?
+}
+
+/// Precedence 2: postfix `%`.
+priv fn parse_postfix(mut p: Parser, env: EvalEnv) -> Value fails { EvalError } {
+    let val = parse_primary(mut p, env)?
+    if p.peek() is .Some(tok) && tok.kind is .Percent {
+        p.pos += 1
+        return make_percent(val)?
+    }
+    val
+}
+
+/// Precedence 1: `( ... )`, literals, aggregates, and single/multi-word variables.
+priv fn parse_primary(mut p: Parser, env: EvalEnv) -> Value fails { EvalError } {
+    let .Some(tok) = p.peek() else { fail .Syntax }
+    match tok.kind {
+        .Number(d) => {
+            p.pos += 1
+            Value.plain(d)
+        }
+        .CurrencyNum(c, d) => {
+            p.pos += 1
+            Value.currency(d, c)
+        }
+        .LParen => {
+            p.pos += 1
+            let inner = parse_additive(mut p, env)?
+            let .Some(close) = p.peek() else { fail .Syntax }
+            if !(close.kind is .RParen) { fail .Syntax }
+            p.pos += 1
+            inner
+        }
+        .Aggregate(agg) => {
+            p.pos += 1
+            p.used_agg = true
+            match agg {
+                .Sum => env.total.sum_value()
+                .Avg => env.total.avg_value()?
+                .Prev => {
+                    let .Some(v) = env.prev else { fail .NoPrev }
+                    v
+                }
+                .Subtotal => {
+                    p.used_subtotal = true
+                    env.subtotal.sum_value()
+                }
+            }
+        }
+        .Word => parse_variable(mut p, env)?
+        _ => fail .Syntax
+    }
+}
+
+/// Matches the longest consecutive word/number sequence present in `env.vars`.
+priv fn parse_variable(mut p: Parser, env: EvalEnv) -> Value fails { EvalError } {
+    let start_pos = p.pos
+    let best_end: u64 = 0
+    let best_binding: Option<VarBinding> = .None
+    let cand = std.bytes.Bytes.with_capacity(32)
+    let cur = start_pos
+    while cur < p.toks.len() {
+        let tok = p.toks[cur]
+        let allowed = match tok.kind {
+            .Word => true
+            .Number(_) => cur > start_pos
+            _ => false
+        }
+        if !allowed { break }
+        if cur > start_pos { cand.push_byte(' ') }
+        let piece = p.token_text(tok)
+        cand.push_str(piece)
+        let name = cand.to_str() catch { std.Malformed { .. } => break }
+        if env.vars.get_view(name) is .Some(b) {
+            best_end = cur + 1
+            best_binding = .Some(VarBinding { value: b.value, from_aggregate: b.from_aggregate })
+        }
+        cur += 1
+    }
+    let .Some(found) = best_binding else { fail .UndefinedVar }
+    p.pos = best_end
+    if found.from_aggregate {
+        p.used_agg = true
+    }
+    found.value
+}
+
+priv fn eval_expr_str(move expr: str, env: EvalEnv) -> (Value, bool, bool) fails { EvalError } {
+    let toks = tokenize_expr(expr)?
+    if toks.is_empty() { fail .Syntax }
+    let p = Parser { src: move expr, toks: move toks, pos: 0, used_agg: false, used_subtotal: false }
+    let val = parse_additive(mut p, env)?
+    if p.pos != p.toks.len() { fail .Syntax }
+    (val, p.used_agg, p.used_subtotal)
+}
+
+/// Evaluates a slice of lines top-to-bottom according to Muni's rules.
+pub fn eval_lines(lines: [str]) -> DocResult {
+    let env = EvalEnv {
+        vars: Map.new()
+        total: Accumulator {}
+        subtotal: Accumulator {}
+        prev: .None
+    }
+    let results: Vec<LineResult> = Vec.with_capacity(lines.len())
+    for i in 0..lines.len() {
+        let code = strip_comment(lines[i])
+        if code.is_empty() {
+            results.push(LineResult { line_index: i, value: .None, formatted: "", from_aggregate: false })
+            continue
+        }
+        let (assign_name, expr_str): (Option<str>, str) = match split_assignment(code) {
+            .Some((name, rhs)) => (.Some(name), rhs)
+            .None => (.None, code)
+        }
+        let evaluated: Option<(Value, bool, bool)> = try {
+            .Some(eval_expr_str(move expr_str, env)?)
+        } catch {
+            EvalError.Syntax | EvalError.UndefinedVar | EvalError.DivByZero
+            | EvalError.IncompatibleUnits | EvalError.Overflow | EvalError.NoPrev
+            | EvalError.InvalidPower => .None
+        }
+        if evaluated is .Some((val, used_agg, used_subtotal)) {
+            if assign_name is .Some(name) {
+                env.vars.insert(move name, VarBinding { value: val, from_aggregate: used_agg })
+            }
+            env.prev = .Some(val)
+            if !used_agg {
+                env.total.add(val)
+                env.subtotal.add(val)
+            }
+            if used_subtotal {
+                env.subtotal = Accumulator {}
+            }
+            results.push(LineResult {
+                line_index: i
+                value: .Some(val)
+                formatted: format_value(val)
+                from_aggregate: used_agg
+            })
+        } else {
+            results.push(LineResult { line_index: i, value: .None, formatted: "", from_aggregate: false })
+        }
+    }
+    let total = env.total.sum_value()
+    DocResult {
+        lines: move results
+        total
+        total_formatted: format_value(total)
+    }
+}
+
+/// Splits a UTF-8 document string into lines (handling `\n` and `\r\n`).
+pub fn split_doc_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() {
+        out.push("")
+        return out
+    }
+    let n = text.len()
+    let start: u64 = 0
+    for i in 0..n {
+        if text.byte(i) == '\n' {
+            let end = if i > start && text.byte(i - 1) == '\r' { i - 1 } else { i }
+            let lv: view str = text[start..end]
+            out.push(lv.to_owned())
+            start = i + 1
+        }
+    }
+    let end = if n > start && text.byte(n - 1) == '\r' { n - 1 } else { n }
+    let tail: view str = text[start..end]
+    out.push(tail.to_owned())
+    out
+}
+
+/// Evaluates an entire UTF-8 document string top-to-bottom.
+pub fn eval_document(text: str) -> DocResult {
+    let lines = split_doc_lines(text)
+    eval_lines(lines)
+}

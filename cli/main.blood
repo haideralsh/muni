@@ -1,0 +1,245 @@
+/// Command-line interface for evaluating Muni calculator notebooks from files, stdin, or `-e`.
+namespace muni_cli
+
+@derive(Copy, Eq)
+priv enum OutputMode {
+    Notepad
+    ResultsOnly
+    TotalOnly
+}
+
+priv struct CliConfig {
+    mode: OutputMode = .Notepad
+    color: bool = false
+    sample: bool = false
+    expr: Option<str> = .None
+    file: Option<str> = .None
+    show_help: bool = false
+}
+
+priv fn parse_args(args: [str]) -> CliConfig {
+    let cfg = CliConfig {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            cfg.show_help = true
+            return cfg
+        } else if a == "--results-only" || a == "-r" {
+            cfg.mode = .ResultsOnly
+        } else if a == "--total" || a == "-t" {
+            cfg.mode = .TotalOnly
+        } else if a == "--color" {
+            cfg.color = true
+        } else if a == "--sample" {
+            cfg.sample = true
+        } else if (a == "-e" || a == "--expr") && i + 1 < args.len() {
+            i += 1
+            cfg.expr = .Some(args[i].clone())
+        } else if !a.starts_with("-") || a == "-" {
+            cfg.file = .Some(a.clone())
+        }
+        i += 1
+    }
+    cfg
+}
+
+priv fn ansi_prefix(kind: muni.HighlightKind) -> str {
+    match kind {
+        .Plain => ""
+        .Number => "\x1b[36m"
+        .Currency => "\x1b[32m"
+        .Percent => "\x1b[33m"
+        .Operator => "\x1b[35m"
+        .Paren => "\x1b[94m"
+        .VariableDef => "\x1b[1;34m"
+        .VariableRef => "\x1b[96m"
+        .Aggregate => "\x1b[1;35m"
+        .Comment => "\x1b[2;3m"
+    }
+}
+
+priv fn highlight_ansi(line: str) -> str {
+    let spans = muni.highlight_line(line)
+    let out = std.bytes.Bytes.with_capacity(line.len() + 32)
+    for sp in spans {
+        let pre = ansi_prefix(sp.kind)
+        if !pre.is_empty() { out.push_str(pre) }
+        let seg: view str = line[sp.start..sp.end]
+        out.push_str(seg.to_owned())
+        if !pre.is_empty() { out.push_str("\x1b[0m") }
+    }
+    out.to_str() catch { std.Malformed { .. } => line.clone() }
+}
+
+priv fn char_count(s: str) -> u64 {
+    let count: u64 = 0
+    for _c in s.chars() {
+        count += 1
+    }
+    count
+}
+
+/// Renders a Muni document in the selected CLI output mode.
+pub fn render_output(text: str, mode: OutputMode, color: bool) -> str {
+    let raw_lines = muni.split_doc_lines(text)
+    let lines: Vec<str> = Vec.with_capacity(raw_lines.len())
+    for l in raw_lines {
+        lines.push(muni.auto_format_line(l))
+    }
+    let doc = muni.eval_lines(lines)
+    let out = std.bytes.Bytes.with_capacity(text.len() * 2 + 64)
+
+    match mode {
+        .TotalOnly => {
+            out.push_str(doc.total_formatted)
+            out.push_byte('\n')
+        }
+        .ResultsOnly => {
+            for r in doc.lines {
+                out.push_str(r.formatted)
+                out.push_byte('\n')
+            }
+        }
+        .Notepad => {
+            let max_left: u64 = 24
+            for l in lines {
+                let w = char_count(l)
+                if w > max_left { max_left = w }
+            }
+            if max_left > 56 { max_left = 56 }
+            for i in 0..lines.len() {
+                let l = lines[i]
+                let w = char_count(l)
+                if color {
+                    out.push_str(highlight_ansi(l))
+                } else {
+                    out.push_str(l)
+                }
+                let pad: u64 = if max_left > w { max_left - w } else { 0 }
+                for _p in 0..pad { out.push_byte(' ') }
+                if color {
+                    out.push_str("  \x1b[2m│\x1b[0m  ")
+                } else {
+                    out.push_str("  │  ")
+                }
+                let res = doc.lines[i].formatted
+                if !res.is_empty() {
+                    if color {
+                        out.push_str("\x1b[1;32m")
+                        out.push_str(res)
+                        out.push_str("\x1b[0m")
+                    } else {
+                        out.push_str(res)
+                    }
+                }
+                out.push_byte('\n')
+            }
+            for _d in 0..(max_left + 16) { out.push_str("─") }
+            out.push_byte('\n')
+            if color {
+                out.push_str("\x1b[1mTotal:\x1b[0m \x1b[1;32m")
+                out.push_str(doc.total_formatted)
+                out.push_str("\x1b[0m\n")
+            } else {
+                out.push_str("Total: ")
+                out.push_str(doc.total_formatted)
+                out.push_byte('\n')
+            }
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => doc.total_formatted }
+}
+
+priv fn help_text() -> str {
+    """
+    muni_cli — notepad-style calculator (CLI mode)
+
+    Usage:
+      muni_cli [OPTIONS] [FILE]
+
+    Options:
+      -e, --expr TEXT    Evaluate an expression or multiline note directly
+      --sample           Evaluate the built-in sample trip budget note
+      -r, --results-only Print only the right-sidebar results (one per line)
+      -t, --total        Print only the running Total
+      --color            Enable ANSI syntax highlighting
+      -h, --help         Show this help message
+
+    If FILE is omitted or `-`, reads UTF-8 text from standard input.
+    """
+}
+
+priv fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg = parse_args(args)
+    if cfg.show_help {
+        std.sys.Stdio.write_out(help_text()) catch {
+            std.sys.IoError { .. } => return 1
+        }
+        return 0
+    }
+    let source: str = if cfg.expr is .Some(e) {
+        e
+    } else if cfg.sample {
+        muni.SAMPLE_NOTE
+    } else if cfg.file is .Some(path) && path != "-" {
+        std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("muni_cli: could not read file '$path'")
+                return 1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("muni_cli: file '$path' is not valid UTF-8")
+                return 1
+            }
+        }
+    } else {
+        let bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("muni_cli: failed reading stdin")
+                return 1
+            }
+        }
+        bytes.to_str() catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("muni_cli: stdin is not valid UTF-8")
+                return 1
+            }
+        }
+    }
+
+    let rendered = render_output(source, cfg.mode, cfg.color)
+    std.sys.Stdio.write_out(rendered) catch {
+        std.sys.IoError { .. } => return 1
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args)
+    }
+}
+
+test "cli renders notepad output with auto-formatted times sign and running total" {
+    let out = render_output("a = $10 * 3\nb = $20\n=total + 10%", .Notepad, false)
+    assert out.contains("a = $10 × 3")
+    assert out.contains("$30")
+    assert out.contains("$20")
+    assert out.contains("$55")
+    assert out.contains("Total: $50")
+}
+
+test "cli results-only and total-only modes" {
+    assert render_output("10\n20\n=sum", .ResultsOnly, false) == "10\n20\n30\n"
+    assert render_output("$100\n$50\n=total + 10%", .TotalOnly, false) == "$150\n"
+}
+
+test "cli reads plain-text file via MemFs" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.write_text("budget.txt", "rent = $1,200\nfood = $300\n=total")?
+        let rc = run_cli(["budget.txt"])
+        assert rc == 0
+    }
+}

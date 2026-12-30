@@ -1,0 +1,347 @@
+/// Shared multi-tab notepad document model used by both the TUI and GUI frontends.
+namespace muni
+
+/// Default sample document demonstrating Muni's features when launched with no file.
+pub const SAMPLE_NOTE: str = """
+    # Trip budget
+    flights = $420    # round-trip
+    hotel = $150 × 3  # 3 nights
+    food = $200
+
+    # Total with 10% buffer
+    =total + 10%
+    """
+
+/// One open notepad tab with line-based editing, cursor tracking, and cached evaluation results.
+pub struct NoteTab {
+    pub title: str
+    pub path: Option<str>
+    pub lines: Vec<str>
+    pub cursor_row: u64
+    pub cursor_col: u64
+    pub dirty: bool
+    pub eval: DocResult
+}
+
+/// Multi-tab notebook state shared across Muni frontends.
+pub struct Notebook {
+    pub tabs: Vec<NoteTab>
+    pub active: u64
+    pub next_untitled: u64
+    pub last_copied: str
+    pub status_msg: str
+}
+
+/// Returns the byte length of the UTF-8 scalar ending at `col` (or 0 if `col == 0`).
+priv fn prev_char_start(s: str, col: u64) -> u64 {
+    if col == 0 { return 0 }
+    let i = if col > s.len() { s.len() } else { col }
+    i -= 1
+    while i > 0 && (s.byte(i) & 0xC0) == 0x80 {
+        i -= 1
+    }
+    i
+}
+
+/// Returns the byte offset of the next UTF-8 scalar after `col`.
+priv fn next_char_end(s: str, col: u64) -> u64 {
+    let n = s.len()
+    if col >= n { return n }
+    let i = col + 1
+    while i < n && (s.byte(i) & 0xC0) == 0x80 {
+        i += 1
+    }
+    i
+}
+
+/// Creates a tab from UTF-8 text (applying `*` -> `×` formatting if requested) and evaluates it.
+pub fn NoteTab.from_text(title: str, path: Option<str>, text: str) -> NoteTab {
+    let lines = split_doc_lines(text)
+    let eval = eval_lines(lines)
+    NoteTab {
+        title: title.clone()
+        path: path.clone()
+        lines: move lines
+        cursor_row: 0
+        cursor_col: 0
+        dirty: false
+        eval: move eval
+    }
+}
+
+/// Re-evaluates all lines in the tab.
+pub fn NoteTab.recompute(mut t: NoteTab) {
+    t.eval = eval_lines(t.lines)
+}
+
+/// Joins all lines with `\n` for saving as a plain UTF-8 file.
+pub fn NoteTab.to_text(t: NoteTab) -> str {
+    std.text.join(t.lines, "\n")
+}
+
+/// Replaces the entire tab text (used by multiline editor synchronization), auto-formatting `*` -> `×`.
+pub fn NoteTab.set_text(mut t: NoteTab, text: str) {
+    let raw = split_doc_lines(text)
+    let formatted: Vec<str> = Vec.with_capacity(raw.len())
+    for line in raw {
+        formatted.push(auto_format_line(line))
+    }
+    t.lines = move formatted
+    if t.cursor_row >= t.lines.len() {
+        t.cursor_row = t.lines.len() - 1
+    }
+    let line_len = t.lines[t.cursor_row].len()
+    if t.cursor_col > line_len {
+        t.cursor_col = line_len
+    }
+    t.dirty = true
+    t.recompute()
+}
+
+/// Inserts a text fragment at the cursor, converting `*` to `×` outside `#` comments.
+pub fn NoteTab.insert_str(mut t: NoteTab, text: str) {
+    let line = t.lines[t.cursor_row]
+    let col = if t.cursor_col > line.len() { line.len() } else { t.cursor_col }
+    let hash = comment_start(line)
+    let ins = if text == "*" && col <= hash { "×" } else { text }
+    let out = std.bytes.Bytes.with_capacity(line.len() + ins.len())
+    let left_v: view str = line[0..col]
+    let right_v: view str = line[col..]
+    out.push_str(left_v.to_owned())
+    out.push_str(ins)
+    out.push_str(right_v.to_owned())
+    let next_line = out.to_str() catch { std.Malformed { .. } => line.clone() }
+    t.lines[t.cursor_row] = next_line
+    t.cursor_col = col + ins.len()
+    t.dirty = true
+    t.recompute()
+}
+
+/// Splits the current line at the cursor (Enter).
+pub fn NoteTab.insert_newline(mut t: NoteTab) {
+    let line = t.lines[t.cursor_row]
+    let col = if t.cursor_col > line.len() { line.len() } else { t.cursor_col }
+    let left_v: view str = line[0..col]
+    let right_v: view str = line[col..]
+    let left = left_v.to_owned()
+    let right = right_v.to_owned()
+    let next: Vec<str> = Vec.with_capacity(t.lines.len() + 1)
+    for i in 0..t.lines.len() {
+        if i == t.cursor_row {
+            next.push(left.clone())
+            next.push(right.clone())
+        } else {
+            next.push(t.lines[i].clone())
+        }
+    }
+    t.lines = move next
+    t.cursor_row += 1
+    t.cursor_col = 0
+    t.dirty = true
+    t.recompute()
+}
+
+/// Deletes the UTF-8 character before the cursor (or joins with the previous line).
+pub fn NoteTab.backspace(mut t: NoteTab) {
+    let line = t.lines[t.cursor_row]
+    let col = if t.cursor_col > line.len() { line.len() } else { t.cursor_col }
+    if col > 0 {
+        let prev = prev_char_start(line, col)
+        let out = std.bytes.Bytes.with_capacity(line.len())
+        let left_v: view str = line[0..prev]
+        let right_v: view str = line[col..]
+        out.push_str(left_v.to_owned())
+        out.push_str(right_v.to_owned())
+        let next_line = out.to_str() catch { std.Malformed { .. } => line.clone() }
+        t.lines[t.cursor_row] = next_line
+        t.cursor_col = prev
+        t.dirty = true
+        t.recompute()
+        return
+    }
+    if t.cursor_row == 0 { return }
+    let prev_row = t.cursor_row - 1
+    let join_col = t.lines[prev_row].len()
+    let merged = "${t.lines[prev_row]}${t.lines[t.cursor_row]}"
+    let next: Vec<str> = Vec.with_capacity(t.lines.len() - 1)
+    for i in 0..t.lines.len() {
+        if i == prev_row {
+            next.push(merged.clone())
+        } else if i != t.cursor_row {
+            next.push(t.lines[i].clone())
+        }
+    }
+    t.lines = move next
+    t.cursor_row = prev_row
+    t.cursor_col = join_col
+    t.dirty = true
+    t.recompute()
+}
+
+/// Deletes the UTF-8 character at the cursor (or joins with the next line).
+pub fn NoteTab.delete_forward(mut t: NoteTab) {
+    let line = t.lines[t.cursor_row]
+    let col = if t.cursor_col > line.len() { line.len() } else { t.cursor_col }
+    if col < line.len() {
+        let after = next_char_end(line, col)
+        let out = std.bytes.Bytes.with_capacity(line.len())
+        let left_v: view str = line[0..col]
+        let right_v: view str = line[after..]
+        out.push_str(left_v.to_owned())
+        out.push_str(right_v.to_owned())
+        let next_line = out.to_str() catch { std.Malformed { .. } => line.clone() }
+        t.lines[t.cursor_row] = next_line
+        t.dirty = true
+        t.recompute()
+        return
+    }
+    if t.cursor_row + 1 >= t.lines.len() { return }
+    let next_row = t.cursor_row + 1
+    let merged = "${t.lines[t.cursor_row]}${t.lines[next_row]}"
+    let next: Vec<str> = Vec.with_capacity(t.lines.len() - 1)
+    for i in 0..t.lines.len() {
+        if i == t.cursor_row {
+            next.push(merged.clone())
+        } else if i != next_row {
+            next.push(t.lines[i].clone())
+        }
+    }
+    t.lines = move next
+    t.dirty = true
+    t.recompute()
+}
+
+pub fn NoteTab.move_left(mut t: NoteTab) {
+    if t.cursor_col > 0 {
+        t.cursor_col = prev_char_start(t.lines[t.cursor_row], t.cursor_col)
+    } else if t.cursor_row > 0 {
+        t.cursor_row -= 1
+        t.cursor_col = t.lines[t.cursor_row].len()
+    }
+}
+
+pub fn NoteTab.move_right(mut t: NoteTab) {
+    let line = t.lines[t.cursor_row]
+    if t.cursor_col < line.len() {
+        t.cursor_col = next_char_end(line, t.cursor_col)
+    } else if t.cursor_row + 1 < t.lines.len() {
+        t.cursor_row += 1
+        t.cursor_col = 0
+    }
+}
+
+pub fn NoteTab.move_up(mut t: NoteTab) {
+    if t.cursor_row == 0 { return }
+    t.cursor_row -= 1
+    let line = t.lines[t.cursor_row]
+    if t.cursor_col > line.len() {
+        t.cursor_col = line.len()
+    } else {
+        t.cursor_col = line.floor_char_boundary(t.cursor_col)
+    }
+}
+
+pub fn NoteTab.move_down(mut t: NoteTab) {
+    if t.cursor_row + 1 >= t.lines.len() { return }
+    t.cursor_row += 1
+    let line = t.lines[t.cursor_row]
+    if t.cursor_col > line.len() {
+        t.cursor_col = line.len()
+    } else {
+        t.cursor_col = line.floor_char_boundary(t.cursor_col)
+    }
+}
+
+pub fn NoteTab.move_home(mut t: NoteTab) {
+    t.cursor_col = 0
+}
+
+pub fn NoteTab.move_end(mut t: NoteTab) {
+    t.cursor_col = t.lines[t.cursor_row].len()
+}
+
+/// Returns the formatted result for `row`, or `.None` if that line has no output.
+pub fn NoteTab.result_at(t: NoteTab, row: u64) -> Option<str> {
+    if row >= t.eval.lines.len() { return .None }
+    if t.eval.lines[row].value is .Some(_) {
+        .Some(t.eval.lines[row].formatted.clone())
+    } else {
+        .None
+    }
+}
+
+/// Creates a notebook initialized with one tab.
+pub fn Notebook.new(title: str, path: Option<str>, text: str) -> Notebook {
+    let tabs: Vec<NoteTab> = []
+    tabs.push(NoteTab.from_text(title, path, text))
+    Notebook {
+        tabs: move tabs
+        active: 0
+        next_untitled: 2
+        last_copied: ""
+        status_msg: ""
+    }
+}
+
+/// Opens a new empty untitled tab and activates it (`⌘T` / `Ctrl+T`).
+pub fn Notebook.new_tab(mut nb: Notebook) {
+    let title = "Untitled ${nb.next_untitled}"
+    nb.next_untitled += 1
+    nb.tabs.push(NoteTab.from_text(title, .None, ""))
+    nb.active = nb.tabs.len() - 1
+    nb.status_msg = "New tab"
+}
+
+/// Closes the tab at `idx` (always keeping at least one tab open).
+pub fn Notebook.close_tab(mut nb: Notebook, idx: u64) {
+    if nb.tabs.len() <= 1 {
+        nb.tabs[0] = NoteTab.from_text("Untitled 1", .None, "")
+        nb.active = 0
+        nb.status_msg = "Cleared tab"
+        return
+    }
+    if idx >= nb.tabs.len() { return }
+    let next: Vec<NoteTab> = Vec.with_capacity(nb.tabs.len() - 1)
+    for i in 0..nb.tabs.len() {
+        if i != idx {
+            next.push(nb.tabs[i].clone())
+        }
+    }
+    nb.tabs = move next
+    if nb.active >= nb.tabs.len() {
+        nb.active = nb.tabs.len() - 1
+    }
+}
+
+/// Switches to tab `idx` if valid.
+pub fn Notebook.select_tab(mut nb: Notebook, idx: u64) {
+    if idx < nb.tabs.len() {
+        nb.active = idx
+    }
+}
+
+/// Cycles to the next tab.
+pub fn Notebook.next_tab(mut nb: Notebook) {
+    if nb.tabs.len() > 1 {
+        nb.active = (nb.active + 1) % nb.tabs.len()
+    }
+}
+
+/// Records that `value` was copied to the clipboard and returns it.
+pub fn Notebook.record_copy(mut nb: Notebook, value: str) -> str {
+    nb.last_copied = value.clone()
+    nb.status_msg = "Copied $value"
+    value.clone()
+}
+
+/// Copies the formatted result of `row` on the active tab (if any), recording status feedback.
+pub fn Notebook.copy_line_result(mut nb: Notebook, row: u64) -> Option<str> {
+    let .Some(val) = nb.tabs[nb.active].result_at(row) else { return .None }
+    .Some(nb.record_copy(val))
+}
+
+/// Copies the running `Total` of the active tab, recording status feedback.
+pub fn Notebook.copy_total(mut nb: Notebook) -> str {
+    let total = nb.tabs[nb.active].eval.total_formatted.clone()
+    nb.record_copy(total)
+}

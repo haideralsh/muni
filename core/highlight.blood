@@ -1,0 +1,162 @@
+/// Syntax highlighter producing non-overlapping byte spans for any Muni line.
+namespace muni
+
+/// Syntax highlight categories matching the Muni specification.
+@derive(Copy, Eq, Hash, Show)
+pub enum HighlightKind {
+    Plain
+    Number
+    Currency
+    Percent
+    Operator
+    Paren
+    VariableDef
+    VariableRef
+    Aggregate
+    Comment
+}
+
+/// A contiguous byte range `[start, end)` with a highlight category.
+@derive(Copy, Eq, Show)
+pub struct HighlightSpan {
+    pub start: u64
+    pub end: u64
+    pub kind: HighlightKind
+}
+
+priv fn push_span(mut spans: Vec<HighlightSpan>, start: u64, end: u64, kind: HighlightKind) {
+    if end <= start { return }
+    let n = spans.len()
+    if n > 0 && spans[n - 1].kind == kind && spans[n - 1].end == start {
+        spans[n - 1].end = end
+        return
+    }
+    spans.push(HighlightSpan { start, end, kind })
+}
+
+/// Tokenizes a single line into contiguous, non-overlapping highlight spans covering `[0, line.len())`.
+pub fn highlight_line(line: str) -> Vec<HighlightSpan> {
+    let spans: Vec<HighlightSpan> = []
+    let n = line.len()
+    if n == 0 { return spans }
+
+    let hash = comment_start(line)
+    let expr_start: u64 = 0
+
+    // Check if the non-comment prefix is a variable assignment (`name = expr`).
+    let code_v: view str = line[0..hash]
+    let code_owned = code_v.to_owned()
+    let trimmed = code_owned.trim()
+    if !trimmed.is_empty() && trimmed.byte(0) != '=' {
+        let eq_opt: Option<u64> = try { .Some(code_owned.find("=")?) } catch { NotFound {} => .None }
+        if eq_opt is .Some(eq_pos) {
+            let lhs_v: view str = line[0..eq_pos]
+            if normalize_var_name(lhs_v.to_owned()) is .Some(_) {
+                // Highlight leading whitespace as Plain, variable name as VariableDef, trailing space as Plain, '=' as Operator.
+                let ls: u64 = 0
+                while ls < eq_pos && is_ws(line.byte(ls)) { ls += 1 }
+                let le = eq_pos
+                while le > ls && is_ws(line.byte(le - 1)) { le -= 1 }
+                push_span(mut spans, 0, ls, .Plain)
+                push_span(mut spans, ls, le, .VariableDef)
+                push_span(mut spans, le, eq_pos, .Plain)
+                push_span(mut spans, eq_pos, eq_pos + 1, .Operator)
+                expr_start = eq_pos + 1
+            }
+        }
+    }
+
+    // Highlight expression portion `[expr_start, hash)`.
+    let i = expr_start
+    while i < hash {
+        let b = line.byte(i)
+        if is_ws(b) {
+            let s = i
+            while i < hash && is_ws(line.byte(i)) { i += 1 }
+            push_span(mut spans, s, i, .Plain)
+            continue
+        }
+        if b == '(' || b == ')' {
+            push_span(mut spans, i, i + 1, .Paren)
+            i += 1
+            continue
+        }
+        if b == '+' || b == '-' || b == '*' || b == '/' || b == '^' {
+            push_span(mut spans, i, i + 1, .Operator)
+            i += 1
+            continue
+        }
+        if is_times_sign_at(line, i) && i + 2 <= hash {
+            push_span(mut spans, i, i + 2, .Operator)
+            i += 2
+            continue
+        }
+        if b == '%' {
+            push_span(mut spans, i, i + 1, .Percent)
+            i += 1
+            continue
+        }
+        if b == '=' {
+            let s = i
+            i += 1
+            let ws = i
+            while i < hash && is_ident_continue(line.byte(i)) { i += 1 }
+            let wv: view str = line[ws..i]
+            let kind: HighlightKind = if i > ws && match_aggregate_word(wv.to_owned()) is .Some(_) {
+                .Aggregate
+            } else {
+                .Operator
+            }
+            push_span(mut spans, s, i, kind)
+            continue
+        }
+        // Currency literal: $10, €30, £100, ¥500
+        if match_currency_at(line, i) is .Some((_, clen)) && i + clen <= hash {
+            let s = i
+            let sub_v: view str = line[0..hash]
+            if scan_number(sub_v.to_owned(), i + clen) is .Some((_, end)) {
+                push_span(mut spans, s, end, .Currency)
+                i = end
+            } else {
+                push_span(mut spans, s, s + clen, .Currency)
+                i = s + clen
+            }
+            continue
+        }
+        // Number or percentage literal (`12.5%`)
+        if is_ascii_digit(b) || (b == '.' && i + 1 < hash && is_ascii_digit(line.byte(i + 1))) {
+            let s = i
+            let sub_v: view str = line[0..hash]
+            if scan_number(sub_v.to_owned(), i) is .Some((_, end)) {
+                if end < hash && line.byte(end) == '%' {
+                    push_span(mut spans, s, end + 1, .Percent)
+                    i = end + 1
+                } else {
+                    push_span(mut spans, s, end, .Number)
+                    i = end
+                }
+                continue
+            }
+        }
+        // Identifier or keyword (`mod`, `of`, `on`, `off`)
+        if is_ident_start(b) {
+            let s = i
+            i += 1
+            while i < hash && is_ident_continue(line.byte(i)) { i += 1 }
+            let wv: view str = line[s..i]
+            let kind: HighlightKind = if is_operator_keyword(wv.to_owned()) { .Operator } else { .VariableRef }
+            push_span(mut spans, s, i, kind)
+            continue
+        }
+        // Advance one UTF-8 scalar safely for any other byte.
+        let s = i
+        i += 1
+        while i < hash && (line.byte(i) & 0xC0) == 0x80 { i += 1 }
+        push_span(mut spans, s, i, .Plain)
+    }
+
+    if hash < n {
+        push_span(mut spans, hash, n, .Comment)
+    }
+    spans
+}
