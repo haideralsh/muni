@@ -48,7 +48,7 @@ priv fn token_style(kind: muni.HighlightKind, invert: bool) -> tui.Style {
 /// Emits syntax-highlighted spans for `line`, highlighting the cursor cell if `show_cursor` is true.
 priv fn draw_highlighted_line(mut v: tui.View<Msg>, line: str, cursor_col: u64, show_cursor: bool) {
     let spans = muni.highlight_line(line)
-    let col = if cursor_col > line.len() { line.len() } else { cursor_col }
+    let col = if cursor_col > line.len() { line.len() } else { line.floor_char_boundary(cursor_col) }
     v.rich(tui.TextOptions { width: .Fill }) { mut v =>
         if line.is_empty() {
             if show_cursor {
@@ -222,7 +222,7 @@ pub fn draw(s: State, mut v: tui.View<Msg>) {
             if !s.nb.status_msg.is_empty() {
                 v.text(s.nb.status_msg, tui.TextOptions { foreground: fg_tab_active })
             }
-            v.text("^T New Tab  ^W Close  ^Y Copy  ^S Save  ^Q Quit", tui.TextOptions {
+            v.text("^T Tab  ^W Close  ^Z Undo  ^Y Copy  ^S Save  ^Q Quit", tui.TextOptions {
                 width: .Fill
                 foreground: fg_muted
                 align: .End
@@ -270,35 +270,44 @@ pub fn update(mut s: State, msg: Msg) -> tui.Action {
     }
 }
 
-priv fn push_utf8_scalar(mut b: std.bytes.Bytes, cp: u32) -> bool {
-    if cp < 0x20 || cp == 0x7F || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF) {
-        return false
-    }
-    if cp < 0x80 {
-        b.push_byte(cp.to_u8())
-    } else if cp < 0x800 {
-        b.push_byte((0xC0 | (cp >> 6)).to_u8())
-        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
-    } else if cp < 0x10000 {
-        b.push_byte((0xE0 | (cp >> 12)).to_u8())
-        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
-        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
-    } else {
-        b.push_byte((0xF0 | (cp >> 18)).to_u8())
-        b.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
-        b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
-        b.push_byte((0x80 | (cp & 0x3F)).to_u8())
-    }
+/// Returns whether `code` is a valid printable Unicode scalar (excluding C0/C1 controls,
+/// surrogates, Kitty private-use functional/modifier key codes `0xE000..=0xF8FF`,
+/// supplementary PUA `>= 0xF0000`, and terminal hazard scalars).
+priv fn is_printable_key(code: u32, mods: u8) -> bool {
+    if code < 32 || code == 127 || code > 0x10FFFF { return false }
+    if code >= 0x80 && code <= 0x9F { return false }
+    if code >= 0xD800 && code <= 0xDFFF { return false }
+    if code >= 0xE000 && code <= 0xF8FF { return false }
+    if code >= 0xF0000 { return false }
+    if terminal.is_term_hazard(code) { return false }
+    // Reject Ctrl, Super/Cmd, Hyper, Meta chords; allow Shift and Caps/Num Lock.
+    let blocking_mods = ui.tokens.MOD_CTRL | ui.tokens.MOD_SUPER | ui.tokens.MOD_HYPER | ui.tokens.MOD_META
+    if (mods & blocking_mods) != 0 { return false }
+    // Allow Option/Alt only when macOS composed a non-ASCII symbol (e.g. €, £, ¥, ×).
+    if (mods & ui.tokens.MOD_ALT) != 0 && code < 0xA0 { return false }
     true
 }
 
-pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
+/// Handles raw terminal keyboard and bracketed-paste events.
+pub fn on_event(mut s: State, ev: terminal.Event, rx: [u8]) -> tui.Action {
+    let idx = s.nb.active
     match ev {
+        .Paste { span } => {
+            let off = span.off.to_u64()
+            let len = span.len.to_u64()
+            if off >= rx.len() || len == 0 { return .None }
+            let end = if off + len > rx.len() { rx.len() } else { off + len }
+            let raw = std.text.from_utf8_lossy(rx[off..end])
+            s.nb.tabs[idx].insert_paste(raw)
+            .Redraw
+        }
         .Key { code, mods, kind, .. } => {
             if kind == terminal.KEY_RELEASE { return .None }
-            let ctrl = (mods & terminal.MOD_CTRL) != 0
-            if ctrl {
-                if code == 'q' || code == 'Q' || code == 'c' || code == 'C' {
+            let ctrl = (mods & ui.tokens.MOD_CTRL) != 0
+            let super_mod = (mods & ui.tokens.MOD_SUPER) != 0
+            let shift = (mods & ui.tokens.MOD_SHIFT) != 0
+            if ctrl || super_mod {
+                if code == 'q' || code == 'Q' || (ctrl && (code == 'c' || code == 'C')) {
                     return .Quit
                 }
                 if code == 't' || code == 'T' {
@@ -307,8 +316,7 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
                     return .Redraw
                 }
                 if code == 'w' || code == 'W' {
-                    let cur = s.nb.active
-                    s.nb.close_tab(cur)
+                    s.nb.close_tab(idx)
                     s.scroll_row = 0
                     return .Redraw
                 }
@@ -317,8 +325,16 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
                     s.scroll_row = 0
                     return .Redraw
                 }
+                if code == 'z' || code == 'Z' {
+                    let changed = if shift { s.nb.tabs[idx].redo() } else { s.nb.tabs[idx].undo() }
+                    return if changed { .Redraw } else { .None }
+                }
+                if code == 'u' || code == 'U' {
+                    s.nb.tabs[idx].delete_to_line_start()
+                    return .Redraw
+                }
                 if code == 'y' || code == 'Y' {
-                    let row = s.nb.tabs[s.nb.active].cursor_row
+                    let row = s.nb.tabs[idx].cursor_row
                     if s.nb.copy_line_result(row) is .Some(val) {
                         s.pending_clipboard = .Some(val)
                     } else {
@@ -333,7 +349,6 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
                 }
                 return .None
             }
-            let idx = s.nb.active
             if code == terminal.KEY_ENTER {
                 s.nb.tabs[idx].insert_newline()
                 return .Redraw
@@ -382,14 +397,10 @@ pub fn on_key(mut s: State, ev: terminal.Event) -> tui.Action {
                 s.nb.status_msg = ""
                 return .Redraw
             }
-            // Printable Unicode scalar (e.g. digits, operators, $, €, £, ¥, *, ×, letters).
-            let buf = std.bytes.Bytes.with_capacity(4)
-            if push_utf8_scalar(mut buf, code) {
-                let ch_opt: Option<str> = try { .Some(buf.to_str()?) } catch { std.Malformed { .. } => .None }
-                if ch_opt is .Some(ch) {
-                    s.nb.tabs[idx].insert_str(ch)
-                    return .Redraw
-                }
+            if is_printable_key(code, mods) {
+                let ch = std.text.from_scalar(code)
+                s.nb.tabs[idx].insert_str(ch)
+                return .Redraw
             }
             .None
         }
@@ -475,8 +486,8 @@ pub fn main() -> u8 {
                 flush_side_effects(mut s)
                 act
             },
-            { mut s, ev, _ =>
-                let act = on_key(mut s, ev)
+            { mut s, ev, rx =>
+                let act = on_event(mut s, ev, rx)
                 flush_side_effects(mut s)
                 act
             },
@@ -498,12 +509,43 @@ test "tui renders split editor, aligned results sidebar, and status bar total" {
     assert app.contains("Total: $1,070")
 }
 
+test "tui ignores standalone shift, cmd, alt, and Kitty PUA functional keys" {
+    let state = State { nb: muni.Notebook.new("Scratch", .None, "") }
+    let empty_rx: [u8; 0] = []
+    // Kitty Left Shift (57441 = 0xE061), Left Super/Cmd (57444 = 0xE064), F1 (57364)
+    assert on_event(mut state, terminal.Event.Key { code: 57441, mods: ui.tokens.MOD_SHIFT, kind: 1 }, empty_rx) is .None
+    assert on_event(mut state, terminal.Event.Key { code: 57444, mods: ui.tokens.MOD_SUPER, kind: 1 }, empty_rx) is .None
+    assert on_event(mut state, terminal.Event.Key { code: ui.tokens.KEY_F1, mods: 0, kind: 1 }, empty_rx) is .None
+    // Cmd+v / Alt+a must never insert literal 'v' or 'a'
+    assert on_event(mut state, terminal.Event.Key { code: 'v', mods: ui.tokens.MOD_SUPER, kind: 1 }, empty_rx) is .None
+    assert on_event(mut state, terminal.Event.Key { code: 'a', mods: ui.tokens.MOD_ALT, kind: 1 }, empty_rx) is .None
+    assert state.nb.tabs[0].lines[0] == ""
+    // Composed macOS Option+currency symbol (€ = U+20AC) still works
+    assert on_event(mut state, terminal.Event.Key { code: 0x20AC, mods: ui.tokens.MOD_ALT, kind: 1 }, empty_rx) is .Redraw
+    assert state.nb.tabs[0].lines[0] == "€"
+}
+
+test "tui bracketed paste inserts multi-line text and converts star to times" {
+    let state = State { nb: muni.Notebook.new("Scratch", .None, "") }
+    let payload: [u8] = "a = $10 * 3\r\nb = $20\n=total"
+    let ev = terminal.Event.Paste { span: std.bytes.Span { off: 0u32, len: payload.len().to_u32() } }
+    assert on_event(mut state, ev, payload) is .Redraw
+    assert state.nb.tabs[0].lines.len() == 3
+    assert state.nb.tabs[0].lines[0] == "a = $10 × 3"
+    assert state.nb.tabs[0].lines[1] == "b = $20"
+    assert state.nb.tabs[0].lines[2] == "=total"
+    assert state.nb.tabs[0].eval.lines[0].formatted == "$30"
+    assert state.nb.tabs[0].eval.lines[2].formatted == "$50"
+    assert state.nb.tabs[0].eval.total_formatted == "$50"
+}
+
 test "tui typing star converts to times sign and updates live result" {
     let state = State { nb: muni.Notebook.new("Scratch", .None, "10 ") }
     state.nb.tabs[0].move_end()
-    let _ = on_key(mut state, terminal.Event.Key { code: '*', mods: 0, kind: 1 })
-    let _ = on_key(mut state, terminal.Event.Key { code: ' ', mods: 0, kind: 1 })
-    let _ = on_key(mut state, terminal.Event.Key { code: '6', mods: 0, kind: 1 })
+    let empty_rx: [u8; 0] = []
+    let _ = on_event(mut state, terminal.Event.Key { code: '*', mods: ui.tokens.MOD_SHIFT, kind: 1 }, empty_rx)
+    let _ = on_event(mut state, terminal.Event.Key { code: ' ', mods: 0, kind: 1 }, empty_rx)
+    let _ = on_event(mut state, terminal.Event.Key { code: '6', mods: 0, kind: 1 }, empty_rx)
 
     let app = tui.TestApp.new<Msg>(60, 10)
     app.draw { mut v => draw(state, mut v) }
@@ -521,7 +563,8 @@ test "tui new tab, copy line result, and copy total update state and view" {
     let _ = update(mut state, .CopyTotal)
     assert state.nb.last_copied == "$100"
 
-    let _ = on_key(mut state, terminal.Event.Key { code: 't', mods: terminal.MOD_CTRL, kind: 1 })
+    let empty_rx: [u8; 0] = []
+    let _ = on_event(mut state, terminal.Event.Key { code: 't', mods: ui.tokens.MOD_CTRL, kind: 1 }, empty_rx)
     assert state.nb.tabs.len() == 2
     assert state.nb.active == 1
 

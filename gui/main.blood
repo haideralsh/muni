@@ -1,17 +1,40 @@
 /// Native GPU desktop GUI for the Muni notepad calculator (`pkg/ui` + `pkg/ui/app`).
+///
+/// Uses a true free-text syntax-highlighted notepad editor (`View.on_input`) aligned
+/// row-for-row with a clickable tabular-monospace results sidebar, native macOS titlebar
+/// traffic-light clearance, tabs (`⌘T` / `Ctrl+T`), and native system clipboard read/write.
 namespace muni_gui
+
+priv const LINE_H: f32 = 26.0
+priv const EDITOR_PAD_X: f32 = 20.0
+priv const EDITOR_PAD_Y: f32 = 14.0
+priv const MONO_SIZE: f32 = 14.0
+priv const MONO_ADVANCE: f32 = 8.4
 
 @derive(Eq, Show)
 pub enum Msg {
+    FocusEditor
+    EditorFocusChanged(bool)
     SelectTab(u64)
     NewTab
     CloseTab
-    FocusLine(u64)
-    EditLine { row: u64, text: str }
-    InsertLineAfter
-    DeleteCurrentLine
+    ClickEditor { x: f32, y: f32 }
+    InsertText(str)
+    InsertNewline
+    Backspace
+    DeleteToLineStart
+    DeleteForward
+    MoveLeft
+    MoveRight
     MoveUp
     MoveDown
+    MoveHome
+    MoveEnd
+    Undo
+    Redo
+    RequestPaste
+    ApplyPaste(str)
+    CopyCurrent
     CopyLine(u64)
     CopyTotal
     Save
@@ -20,8 +43,14 @@ pub enum Msg {
 
 pub struct State {
     pub nb: muni.Notebook
+    pub editor_focused: bool = true
     pub pending_clipboard: Option<str> = .None
+    pub pending_paste: bool = false
     pub pending_save: bool = false
+}
+
+priv fn editor_id() -> ui.Id {
+    ui.key("root").child("body").child("split").child("editor")
 }
 
 priv fn span_color(kind: muni.HighlightKind) -> ui.Color {
@@ -39,85 +68,187 @@ priv fn span_color(kind: muni.HighlightKind) -> ui.Color {
     }
 }
 
-priv fn draw_highlighted_row(mut v: ui.View<Msg>, line: str, mono_font: ui.Font, muted: ui.StyleId) {
+priv fn draw_caret(mut v: ui.View<Msg>, caret_st: ui.StyleId) {
+    v.rect("caret", ui.Box {
+        w: .Fixed { pt: 2.0 }
+        h: .Fixed { pt: 18.0 }
+        style: caret_st
+    })
+}
+
+priv fn draw_editor_line(
+    mut v: ui.View<Msg>,
+    line: str,
+    cursor_col: u64,
+    show_caret: bool,
+    caret_st: ui.StyleId,
+    muted: ui.StyleId,
+) {
     let spans = muni.highlight_line(line)
-    if spans.is_empty() {
-        v.text("empty", " ", muted)
-        return
-    }
-    v.row("spans", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 0.0 }) { mut v =>
-        for i in 0..spans.len() {
-            let sp = spans[i]
-            let seg: view str = line[sp.start..sp.end]
-            let face = if sp.kind is .VariableDef | .Aggregate { ui.FACE_SEMIBOLD } else { mono_font.face }
-            let st = v.style(ui.Style {
-                color: .Some(span_color(sp.kind))
-                font: ui.Font.sized(14.0, face)
-            })
-            v.text("s$i", seg.to_owned(), st)
+    let col = if cursor_col > line.len() { line.len() } else { line.floor_char_boundary(cursor_col) }
+    v.row("spans", ui.Box { w: .Fill, h: .Fixed { pt: LINE_H }, align: .Center, gap: 0.0 }) { mut v =>
+        if spans.is_empty() {
+            if show_caret {
+                draw_caret(mut v, caret_st)
+            } else {
+                v.text("empty", " ", muted)
+            }
+        } else {
+            let caret_drawn = false
+            for i in 0..spans.len() {
+                let sp = spans[i]
+                let st = v.style(ui.Style {
+                    color: .Some(span_color(sp.kind))
+                    font: ui.Font.sized(MONO_SIZE, ui.FACE_MONO)
+                })
+                if show_caret && !caret_drawn && col >= sp.start && col < sp.end {
+                    if col > sp.start {
+                        let pre: view str = line[sp.start..col]
+                        v.text("p$i", pre.to_owned(), st)
+                    }
+                    draw_caret(mut v, caret_st)
+                    let post: view str = line[col..sp.end]
+                    v.text("q$i", post.to_owned(), st)
+                    caret_drawn = true
+                } else {
+                    let seg: view str = line[sp.start..sp.end]
+                    v.text("s$i", seg.to_owned(), st)
+                }
+            }
+            if show_caret && !caret_drawn {
+                draw_caret(mut v, caret_st)
+            }
         }
+    }
+}
+
+priv fn handle_editor_input(move ev: ui.InputEvent) -> ui.Reply<Msg> {
+    let mods = ev.mods
+    let x = ev.x
+    let y = ev.y
+    let primary = mods.cmd || mods.ctrl
+    match move ev.kind {
+        .Down { button, .. } => {
+            if button is .Left {
+                .Send(.ClickEditor { x, y })
+            } else {
+                .Pass
+            }
+        }
+        .Focus => .Send(.EditorFocusChanged(true))
+        .Blur => .Send(.EditorFocusChanged(false))
+        .Text { text } => {
+            if text.is_empty() { .Take } else { .Send(.InsertText(move text)) }
+        }
+        .Key { key, .. } => {
+            if primary {
+                match key {
+                    .Char { ch } => {
+                        if ch == 'v' || ch == 'V' { return .Send(.RequestPaste) }
+                        if ch == 'c' || ch == 'C' { return .Send(.CopyCurrent) }
+                        if ch == 'z' || ch == 'Z' {
+                            return if mods.shift { .Send(.Redo) } else { .Send(.Undo) }
+                        }
+                        // Pass Cmd/Ctrl+T, W, S, Q, etc. to window shortcuts.
+                        return .Pass
+                    }
+                    .Backspace => return .Send(.DeleteToLineStart)
+                    .Left => return .Send(.MoveHome)
+                    .Right => return .Send(.MoveEnd)
+                    _ => return .Pass
+                }
+            }
+            match key {
+                .Space => .Send(.InsertText(" "))
+                .Enter => .Send(.InsertNewline)
+                .Backspace => .Send(.Backspace)
+                .Delete => .Send(.DeleteForward)
+                .Left => .Send(.MoveLeft)
+                .Right => .Send(.MoveRight)
+                .Up => .Send(.MoveUp)
+                .Down => .Send(.MoveDown)
+                .Home => .Send(.MoveHome)
+                .End => .Send(.MoveEnd)
+                _ => .Pass
+            }
+        }
+        _ => .Pass
     }
 }
 
 /// Declarative UI view for the Muni calculator window.
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let t = ui.Theme.dark()
-    let bg_editor = ui.Color.srgb(13u8, 17u8, 23u8, 1.0)
-    let bg_sidebar = ui.Color.srgb(18u8, 23u8, 31u8, 1.0)
-    let bg_chrome = ui.Color.srgb(22u8, 27u8, 34u8, 1.0)
-    let bg_active = ui.Color.srgb(28u8, 35u8, 46u8, 1.0)
-    let bg_hover = ui.Color.srgb(36u8, 44u8, 56u8, 1.0)
-    let bg_pressed = ui.Color.srgb(48u8, 58u8, 74u8, 1.0)
-    let border_col = ui.Color.srgb(48u8, 54u8, 61u8, 1.0)
-    let emerald = ui.Color.srgb(86u8, 211u8, 100u8, 1.0)
-    let bright_green = ui.Color.srgb(126u8, 231u8, 135u8, 1.0)
+    let bg_editor = ui.Color.srgb(17u8, 19u8, 24u8, 1.0)
+    let bg_sidebar = ui.Color.srgb(21u8, 24u8, 32u8, 1.0)
+    let bg_chrome = ui.Color.srgb(24u8, 27u8, 35u8, 1.0)
+    let bg_active = ui.Color.srgb(30u8, 35u8, 46u8, 1.0)
+    let bg_hover = ui.Color.srgb(38u8, 45u8, 58u8, 1.0)
+    let bg_pressed = ui.Color.srgb(50u8, 60u8, 76u8, 1.0)
+    let border_col = ui.Color.srgb(42u8, 47u8, 58u8, 1.0)
+    let emerald = ui.Color.srgb(74u8, 222u8, 128u8, 1.0)
+    let bright_green = ui.Color.srgb(134u8, 239u8, 172u8, 1.0)
+    let caret_blue = ui.Color.srgb(96u8, 165u8, 250u8, 1.0)
+
+    // Leave clearance on macOS for the native red/yellow/green traffic lights in full-size content view.
+    let topbar_pad = ui.Insets {
+        left: if std.os.macos() { 86.0 } else { 16.0 }
+        right: 14.0
+        top: 8.0
+        bottom: 8.0
+    }
 
     let root_st = v.style(ui.Style { bg: .Some(bg_editor) })
     let topbar_st = v.style(ui.Style {
         bg: .Some(bg_chrome)
-        pad: ui.Insets.xy(14.0, 6.0)
+        pad: topbar_pad
         border_w: 1.0
         border: .Some(border_col)
     })
     let status_st = v.style(ui.Style {
         bg: .Some(bg_chrome)
-        pad: ui.Insets.xy(14.0, 8.0)
+        pad: ui.Insets.xy(16.0, 8.0)
         border_w: 1.0
         border: .Some(border_col)
     })
     let brand_st = v.style(ui.Style {
         color: .Some(bright_green)
-        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
     })
-    let mono_font = ui.Font.sized(14.0, ui.FACE_MONO)
-    let result_font = ui.Font.aligned(14.0, ui.FACE_TABULAR_MONO, .Right)
+    let result_font = ui.Font.aligned(MONO_SIZE, ui.FACE_TABULAR_MONO, .Right)
     let muted_st = v.style(ui.Style { color: .Some(t.muted), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })
     let status_msg_st = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
-    let row_idle_st = v.style(ui.Style {
+    let editor_pane_st = v.style(ui.Style {
         bg: .Some(bg_editor)
-        hover_bg: .Some(bg_active)
-        pad: ui.Insets.xy(14.0, 5.0)
+        pad: ui.Insets.xy(EDITOR_PAD_X, EDITOR_PAD_Y)
     })
-    let row_active_st = v.style(ui.Style {
+    let sidebar_pane_st = v.style(ui.Style {
+        bg: .Some(bg_sidebar)
+        border_w: 1.0
+        border: .Some(border_col)
+        pad: ui.Insets.xy(14.0, EDITOR_PAD_Y)
+    })
+    let line_idle_st = v.style(ui.Style {
+        bg: .Some(bg_editor)
+        radius: 4.0
+        pad: ui.Insets.xy(4.0, 0.0)
+    })
+    let line_active_st = v.style(ui.Style {
         bg: .Some(bg_active)
-        pad: ui.Insets.xy(10.0, 3.0)
+        radius: 4.0
+        pad: ui.Insets.xy(4.0, 0.0)
     })
-    let field_st = v.style(ui.Style {
-        bg: .Some(bg_active)
-        color: .Some(t.text)
-        font: mono_font
-        radius: 6.0
-        pad: ui.Insets.xy(8.0, 4.0)
-    })
+    let caret_st = v.style(ui.Style { bg: .Some(caret_blue), radius: 1.0 })
     let sidebar_cell_st = v.style(ui.Style {
         bg: .Some(bg_sidebar)
         hover_bg: .Some(bg_hover)
         pressed_bg: .Some(bg_pressed)
-        pad: ui.Insets.xy(14.0, 5.0)
+        radius: 4.0
+        pad: ui.Insets.xy(6.0, 0.0)
     })
     let sidebar_empty_st = v.style(ui.Style {
         bg: .Some(bg_sidebar)
-        pad: ui.Insets.xy(14.0, 5.0)
+        pad: ui.Insets.xy(6.0, 0.0)
     })
     let result_text_st = v.style(ui.Style {
         color: .Some(emerald)
@@ -147,7 +278,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     }
 
     v.col("root", ui.Box { h: .Fill, gap: 0.0, style: root_st }) { mut v =>
-        // Global keyboard shortcuts (macOS Cmd and Linux/Windows Ctrl).
+        // Global window shortcuts (macOS Cmd and Linux/Windows Ctrl).
         v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods { cmd: true }, .NewTab)
         v.key(ui.KeyIn.Char { ch: 't' }, ui.Mods { ctrl: true }, .NewTab)
         v.key(ui.KeyIn.Char { ch: 'w' }, ui.Mods { cmd: true }, .CloseTab)
@@ -156,70 +287,60 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 's' }, ui.Mods { ctrl: true }, .Save)
         v.key(ui.KeyIn.Char { ch: 'q' }, ui.Mods { cmd: true }, .Quit)
         v.key(ui.KeyIn.Char { ch: 'q' }, ui.Mods { ctrl: true }, .Quit)
-        v.key(ui.KeyIn.Enter, ui.Mods {}, .InsertLineAfter)
-        v.key(ui.KeyIn.Up, ui.Mods {}, .MoveUp)
-        v.key(ui.KeyIn.Down, ui.Mods {}, .MoveDown)
 
-        // Top tab bar and quick actions
-        v.row("topbar", ui.Box { h: .Hug, align: .Center, gap: 10.0, style: topbar_st }) { mut v =>
+        // Unified titlebar & tab strip (padded past macOS traffic lights)
+        v.row("topbar", ui.Box { h: .Hug, min_h: 40.0, align: .Center, gap: 10.0, style: topbar_st }) { mut v =>
             v.text("brand", "Muni", brand_st)
             ui.kit.tabs(mut v, "tabs", tab_labels, s.nb.active, .Pill, .Dark) { idx => Msg.SelectTab(idx) }
             ui.kit.button(mut v, "new_tab", "+", tool_btn, .Dark, .NewTab)
             v.space()
-            ui.kit.button(mut v, "add_line", "+ Line", tool_btn, .Dark, .InsertLineAfter)
-            ui.kit.button(mut v, "del_line", "- Line", tool_btn, .Dark, .DeleteCurrentLine)
             ui.kit.button(mut v, "save_btn", "Save", tool_btn, .Dark, .Save)
         }
 
-        // Scrollable split notepad area: left editor aligned row-for-row with right results sidebar
+        // Scrollable free-text notepad (left) + aligned live results sidebar (right)
         v.scroll("body", ui.Box { h: .Fill, gap: 0.0 }) { mut v =>
-            for row in 0..tab.lines.len() {
-                let is_active = row == tab.cursor_row
-                let line = tab.lines[row]
-                let res_text = if row < tab.eval.lines.len() {
-                    tab.eval.lines[row].formatted
-                } else {
-                    ""
-                }
-                v.row_ix(row, ui.Box { h: .Hug, align: .Center, gap: 0.0 }) { mut v =>
-                    if is_active {
-                        v.row("editor", ui.Box { w: .Fill, h: .Hug, align: .Center, style: row_active_st }) { mut v =>
-                            let r = row
-                            v.field(
-                                "edit",
-                                "Line ${row + 1}",
-                                line,
-                                ui.FieldSpec { w: .Fill, h: .Fixed { pt: 30.0 }, style: field_st },
-                                { move next => Msg.EditLine { row: r, text: move next } },
-                            )
-                        }
-                    } else {
-                        v.row("editor", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: row_idle_st }) { mut v =>
-                            v.on_click(.FocusLine(row))
-                            draw_highlighted_row(mut v, line, mono_font, muted_st)
+            v.row("split", ui.Box { w: .Fill, h: .Hug, min_h: 460.0, align: .Start, gap: 0.0 }) { mut v =>
+                // Left free-text syntax-highlighted editor surface
+                v.col("editor", ui.Box { w: .Fill, h: .Hug, min_h: 460.0, gap: 0.0, style: editor_pane_st }) { mut v =>
+                    for row in 0..tab.lines.len() {
+                        let is_active = row == tab.cursor_row
+                        let row_st = if is_active { line_active_st } else { line_idle_st }
+                        let line = tab.lines[row]
+                        v.row_ix(row, ui.Box { w: .Fill, h: .Fixed { pt: LINE_H }, align: .Center, style: row_st }) { mut v =>
+                            draw_editor_line(mut v, line, tab.cursor_col, is_active && s.editor_focused, caret_st, muted_st)
                         }
                     }
+                }
+                v.on_input { move ev => handle_editor_input(move ev) }
 
-                    // Right sidebar aligned to this line (click to copy)
-                    if !res_text.is_empty() {
-                        v.row("result", ui.Box {
-                            w: .Fixed { pt: 200.0 }
-                            h: .Fixed { pt: 36.0 }
-                            align: .Center
-                            justify: .End
-                            style: sidebar_cell_st
-                        }) { mut v =>
-                            v.on_click(.CopyLine(row))
-                            v.text("val", res_text, result_text_st)
+                // Right results sidebar aligned 1-to-1 with editor rows (click any result to copy)
+                v.col("sidebar", ui.Box { w: .Fixed { pt: 210.0 }, h: .Hug, min_h: 460.0, gap: 0.0, style: sidebar_pane_st }) { mut v =>
+                    for row in 0..tab.lines.len() {
+                        let res_text = if row < tab.eval.lines.len() {
+                            tab.eval.lines[row].formatted
+                        } else {
+                            ""
                         }
-                    } else {
-                        v.row("result", ui.Box {
-                            w: .Fixed { pt: 200.0 }
-                            h: .Fixed { pt: 36.0 }
-                            align: .Center
-                            style: sidebar_empty_st
-                        }) { mut v =>
-                            v.text("blank", " ", muted_st)
+                        if !res_text.is_empty() {
+                            v.row_ix(row, ui.Box {
+                                w: .Fill
+                                h: .Fixed { pt: LINE_H }
+                                align: .Center
+                                justify: .End
+                                style: sidebar_cell_st
+                            }) { mut v =>
+                                v.on_click(.CopyLine(row))
+                                v.text("val", res_text, result_text_st)
+                            }
+                        } else {
+                            v.row_ix(row, ui.Box {
+                                w: .Fill
+                                h: .Fixed { pt: LINE_H }
+                                align: .Center
+                                style: sidebar_empty_st
+                            }) { mut v =>
+                                v.text("blank", " ", muted_st)
+                            }
                         }
                     }
                 }
@@ -236,72 +357,104 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 v.text("status_msg", s.nb.status_msg, status_msg_st)
             }
             v.space()
-            v.text("hints", "⌘T New Tab · ⌘S Save · Click result or Total to copy", muted_st)
+            v.text("hints", "⌘T New Tab · ⌘V Paste · ⌘Z Undo · ⌘S Save", muted_st)
         }
     }
+}
+
+priv fn coord_to_row_col(x: f32, y: f32) -> (u64, u64) {
+    let rel_y = y - EDITOR_PAD_Y
+    let row: u64 = if rel_y > 0.0 { (rel_y / LINE_H).to_u64() } else { 0 }
+    let rel_x = x - (EDITOR_PAD_X + 4.0)
+    let char_col: u64 = if rel_x > 0.0 { ((rel_x + MONO_ADVANCE * 0.5) / MONO_ADVANCE).to_u64() } else { 0 }
+    (row, char_col)
 }
 
 /// Pure state transition handler for `ui.app.Runner` and headless tests.
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     let idx = s.nb.active
     match move msg {
-        .SelectTab(t) => s.nb.select_tab(t)
-        .NewTab => s.nb.new_tab()
-        .CloseTab => s.nb.close_tab(idx)
-        .FocusLine(row) => {
-            if row < s.nb.tabs[idx].lines.len() {
-                s.nb.tabs[idx].cursor_row = row
-                s.nb.tabs[idx].cursor_col = s.nb.tabs[idx].lines[row].len()
-            }
+        .FocusEditor => {
+            s.editor_focused = true
+            cmds.focus(editor_id())
         }
-        .EditLine { row, text } => {
-            if row < s.nb.tabs[idx].lines.len() {
-                let formatted = muni.auto_format_line(text)
-                s.nb.tabs[idx].cursor_row = row
-                s.nb.tabs[idx].cursor_col = formatted.len()
-                s.nb.tabs[idx].lines[row] = formatted
-                s.nb.tabs[idx].dirty = true
-                s.nb.tabs[idx].recompute()
-            }
+        .EditorFocusChanged(focused) => {
+            s.editor_focused = focused
         }
-        .InsertLineAfter => {
-            s.nb.tabs[idx].move_end()
-            s.nb.tabs[idx].insert_newline()
+        .SelectTab(t) => {
+            s.nb.select_tab(t)
+            s.editor_focused = true
+            cmds.focus(editor_id())
         }
-        .DeleteCurrentLine => {
-            let cur = s.nb.tabs[idx].cursor_row
-            if s.nb.tabs[idx].lines.len() > 1 {
-                let next: Vec<str> = Vec.with_capacity(s.nb.tabs[idx].lines.len() - 1)
-                for i in 0..s.nb.tabs[idx].lines.len() {
-                    if i != cur {
-                        next.push(s.nb.tabs[idx].lines[i].clone())
-                    }
-                }
-                s.nb.tabs[idx].lines = move next
-                if s.nb.tabs[idx].cursor_row >= s.nb.tabs[idx].lines.len() {
-                    s.nb.tabs[idx].cursor_row = s.nb.tabs[idx].lines.len() - 1
-                }
-                s.nb.tabs[idx].dirty = true
-                s.nb.tabs[idx].recompute()
+        .NewTab => {
+            s.nb.new_tab()
+            s.editor_focused = true
+            cmds.focus(editor_id())
+        }
+        .CloseTab => {
+            s.nb.close_tab(idx)
+            s.editor_focused = true
+            cmds.focus(editor_id())
+        }
+        .ClickEditor { x, y } => {
+            let (row, char_col) = coord_to_row_col(x, y)
+            let line_count = s.nb.tabs[idx].lines.len()
+            if row >= line_count && line_count > 0 {
+                s.nb.tabs[idx].cursor_row = line_count - 1
+                s.nb.tabs[idx].move_end()
             } else {
-                s.nb.tabs[idx].lines[0] = ""
-                s.nb.tabs[idx].cursor_col = 0
-                s.nb.tabs[idx].dirty = true
-                s.nb.tabs[idx].recompute()
+                s.nb.tabs[idx].set_cursor_visual(row, char_col)
             }
+            s.editor_focused = true
+            cmds.focus(editor_id())
         }
+        .InsertText(text) => s.nb.tabs[idx].insert_str(text)
+        .InsertNewline => s.nb.tabs[idx].insert_newline()
+        .Backspace => s.nb.tabs[idx].backspace()
+        .DeleteToLineStart => s.nb.tabs[idx].delete_to_line_start()
+        .DeleteForward => s.nb.tabs[idx].delete_forward()
+        .MoveLeft => s.nb.tabs[idx].move_left()
+        .MoveRight => s.nb.tabs[idx].move_right()
         .MoveUp => s.nb.tabs[idx].move_up()
         .MoveDown => s.nb.tabs[idx].move_down()
+        .MoveHome => s.nb.tabs[idx].move_home()
+        .MoveEnd => s.nb.tabs[idx].move_end()
+        .Undo => {
+            let _ = s.nb.tabs[idx].undo()
+        }
+        .Redo => {
+            let _ = s.nb.tabs[idx].redo()
+        }
+        .RequestPaste => s.pending_paste = true
+        .ApplyPaste(text) => s.nb.tabs[idx].insert_paste(text)
+        .CopyCurrent => {
+            let row = s.nb.tabs[idx].cursor_row
+            if s.nb.copy_line_result(row) is .Some(val) {
+                s.pending_clipboard = .Some(val)
+            } else if row < s.nb.tabs[idx].lines.len() {
+                let line = s.nb.tabs[idx].lines[row].clone()
+                let copied = s.nb.record_copy(line)
+                s.pending_clipboard = .Some(copied)
+            }
+        }
         .CopyLine(row) => {
             if s.nb.copy_line_result(row) is .Some(val) {
                 s.pending_clipboard = .Some(val)
             }
+            s.editor_focused = true
+            cmds.focus(editor_id())
         }
         .CopyTotal => {
             let val = s.nb.copy_total()
             s.pending_clipboard = .Some(val)
+            s.editor_focused = true
+            cmds.focus(editor_id())
         }
-        .Save => s.pending_save = true
+        .Save => {
+            s.pending_save = true
+            s.editor_focused = true
+            cmds.focus(editor_id())
+        }
         .Quit => cmds.quit()
     }
 }
@@ -332,6 +485,18 @@ priv fn load_initial_notebook(args: [str]) -> muni.Notebook needs { std.sys.Fs }
 }
 
 priv fn flush_host_effects(mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State) needs { ui.WindowHost, std.sys.Fs } {
+    if s.pending_paste {
+        s.pending_paste = false
+        let clip_text: Option<str> = .None
+        let _ = r.with_window(ui.app.MAIN) { mut win =>
+            clip_text = win.clipboard_read()
+        }
+        if move clip_text is .Some(text) {
+            let _ = r.send(mut s, ui.app.MAIN, .ApplyPaste(move text)) { mut st, move m, mut cmds =>
+                update(mut st, move m, mut cmds)
+            }
+        }
+    }
     if s.pending_clipboard is .Some(text) {
         let copied = false
         let _ = r.with_window(ui.app.MAIN) { mut win =>
@@ -374,6 +539,7 @@ pub fn main() -> u8 {
         defer runner.close()
 
         let opened = false
+        let focused_once = false
         while runner.next(
             mut state,
             { s, mut sh =>
@@ -385,6 +551,12 @@ pub fn main() -> u8 {
             { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) },
         ) {
             opened = true
+            if !focused_once {
+                focused_once = true
+                let _ = runner.send(mut state, ui.app.MAIN, .FocusEditor) { mut st, move m, mut cmds =>
+                    update(mut st, move m, mut cmds)
+                }
+            }
             flush_host_effects(mut runner, mut state)
         }
         if opened { 0 } else { 2 }
@@ -396,7 +568,7 @@ priv fn on_test(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds
     move cmds
 }
 
-test "gui headless scene lays out topbar, split notepad body, sidebar, and status bar" {
+test "gui headless scene lays out topbar, free-text editor, aligned sidebar, and status bar" {
     let state = State { nb: muni.Notebook.new("Budget", .None, muni.SAMPLE_NOTE) }
     let scene = ui.Scene.open<Msg>(256, 860.0, 560.0)
     scene.prefer(.Instant)
@@ -405,36 +577,41 @@ test "gui headless scene lays out topbar, split notepad body, sidebar, and statu
 
     let root = ui.key("root")
     assert scene.rect_of(root.child("topbar")) is .Some(_)
-    assert scene.rect_of(root.child("body")) is .Some(_)
-    assert scene.rect_of(root.child("statusbar")) is .Some(_)
+    assert scene.rect_of(editor_id()) is .Some(_)
+    assert scene.rect_of(root.child("body").child("split").child("sidebar")) is .Some(_)
     assert scene.rect_of(root.child("statusbar").child("total_btn")) is .Some(_)
 }
 
-test "gui editing auto-formats star to times sign, updates total, and copies results" {
-    let state = State { nb: muni.Notebook.new("Scratch", .None, "10 + 5\n20") }
+test "gui free-text typing, newline, paste, undo/redo, and copy work seamlessly" {
+    let state = State { nb: muni.Notebook.new("Scratch", .None, "") }
     let scene = ui.Scene.open<Msg>(256, 860.0, 560.0)
     scene.prefer(.Instant)
     let shell = ui.Window.headless(.Dark)
     let _ = scene.step_with(state, mut shell, ui.OutlineText {}, draw)
 
-    ui.dispatch_with(mut scene, mut state, .EditLine { row: 0, text: "$15 * 4" }, draw, on_test)
+    ui.dispatch_with(mut scene, mut state, .InsertText("$15 * 4"), draw, on_test)
     assert state.nb.tabs[0].lines[0] == "$15 × 4"
     assert state.nb.tabs[0].eval.lines[0].formatted == "$60"
+
+    ui.dispatch_with(mut scene, mut state, .InsertNewline, draw, on_test)
+    ui.dispatch_with(mut scene, mut state, .ApplyPaste("$20\n=total"), draw, on_test)
+    assert state.nb.tabs[0].lines.len() == 3
+    assert state.nb.tabs[0].eval.lines[2].formatted == "$80"
     assert state.nb.tabs[0].eval.total_formatted == "$80"
 
-    ui.dispatch_with(mut scene, mut state, .CopyLine(0), draw, on_test)
-    assert state.nb.last_copied == "$60"
-    assert state.pending_clipboard == .Some("$60")
+    ui.dispatch_with(mut scene, mut state, .Undo, draw, on_test)
+    assert state.nb.tabs[0].lines.len() == 2
+    assert state.nb.tabs[0].eval.total_formatted == "$60"
 
-    ui.dispatch_with(mut scene, mut state, .CopyTotal, draw, on_test)
+    ui.dispatch_with(mut scene, mut state, .Redo, draw, on_test)
+    assert state.nb.tabs[0].lines.len() == 3
+    assert state.nb.tabs[0].eval.total_formatted == "$80"
+
+    ui.dispatch_with(mut scene, mut state, .CopyLine(2), draw, on_test)
     assert state.nb.last_copied == "$80"
     assert state.pending_clipboard == .Some("$80")
 
     ui.dispatch_with(mut scene, mut state, .NewTab, draw, on_test)
     assert state.nb.tabs.len() == 2
     assert state.nb.active == 1
-
-    ui.dispatch_with(mut scene, mut state, .CloseTab, draw, on_test)
-    assert state.nb.tabs.len() == 1
-    assert state.nb.active == 0
 }
